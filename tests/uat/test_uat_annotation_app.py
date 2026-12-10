@@ -39,14 +39,22 @@ def test_us_aa_01_review_confidence_and_public_selection() -> None:
         ("R-litigation-defenses", 0.88),
     ]
 
+    reject(annotation, comment="The span refers to a defense.")
     returned = promote(annotation, 1)
 
     assert returned is annotation
     assert annotation.state == "confirmed"
+    assert annotation.dismissed_at is None
     assert annotation.primary_iri == defenses.iri
     assert annotation.concepts == [defenses, arbitration]
     assert annotation.lineage[-1].action == "user_promotion"
     assert annotation.lineage[-1].detail == f"promoted {defenses.iri}"
+    competing = Annotation(
+        span=annotation.span,
+        concepts=[ConceptTag(iri=defenses.iri, label=defenses.label, confidence=0.7)],
+    )
+    segments = render_segments(annotation.span.text, [competing, annotation])
+    assert [segment.annotation_ids for segment in segments] == [(annotation.id,)]
 
 
 def test_us_aa_02_reject_and_restore_tags(tmp_path: Path) -> None:
