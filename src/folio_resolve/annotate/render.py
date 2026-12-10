@@ -1,16 +1,13 @@
-"""Span-layout primitive — the boundary-sweep, ported to Python.
+"""Sweep annotation boundaries to produce display segments with text offsets.
 
-folio-enrich's ``renderAnnotatedText`` computes non-overlapping display segments from possibly
-overlapping/nested annotation spans by collecting all boundary points, sorting them, and, for each
-adjacent-point segment, finding the annotations that cover it. That algorithm is display-framework
-agnostic, so we lift it as a **library primitive** that returns ``RenderedSegment`` offset tuples;
-the folio-insights v2 Svelte component (separate op) consumes these to draw nested chips. Returning
-offsets — not HTML — keeps the library UI-neutral.
+This framework-neutral primitive adapts folio-enrich's ``renderAnnotatedText``.
 """
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass
+from itertools import pairwise
 
 from .models import Annotation
 
@@ -28,23 +25,32 @@ def render_segments(text: str, annotations: list[Annotation]) -> list[RenderedSe
     if not text:
         return []
 
-    points: set[int] = {0, len(text)}
-    for ann in annotations:
-        points.add(max(0, ann.span.start))
-        points.add(min(len(text), ann.span.end))
-    ordered = sorted(p for p in points if 0 <= p <= len(text))
+    length = len(text)
+    points = {0, length}
+    starts: dict[int, list[int]] = defaultdict(list)
+    ends: dict[int, list[int]] = defaultdict(list)
+    for index, ann in enumerate(annotations):
+        span = ann.span
+        start = max(0, span.start)
+        end = min(length, span.end)
+        # Empty and reversed spans can still introduce boundaries inside the text.
+        points.update((start, end))
+        if start < end:
+            starts[start].append(index)
+            ends[end].append(index)
+    ordered = sorted(point for point in points if 0 <= point <= length)
 
+    active: set[int] = set()
     segments: list[RenderedSegment] = []
-    for i in range(len(ordered) - 1):
-        seg_start, seg_end = ordered[i], ordered[i + 1]
-        if seg_start >= seg_end:
-            continue
-        covering = [
-            ann for ann in annotations if ann.span.start <= seg_start and ann.span.end >= seg_end
-        ]
+    for seg_start, seg_end in pairwise(ordered):
+        active.difference_update(ends.get(seg_start, ()))
+        active.update(starts.get(seg_start, ()))
+
         # Dedup by primary IRI, keeping the highest-confidence annotation per IRI.
         best_by_iri: dict[str, Annotation] = {}
-        for ann in covering:
+        # Input order resolves ties and determines the first appearance of each IRI.
+        for index in sorted(active):
+            ann = annotations[index]
             iri = ann.primary_iri or f"__no_iri_{ann.id}"
             conf = ann.concepts[0].confidence if ann.concepts else 0.0
             existing = best_by_iri.get(iri)
