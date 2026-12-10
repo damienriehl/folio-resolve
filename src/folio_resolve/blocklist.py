@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass
 from importlib import resources
@@ -137,7 +139,25 @@ class AliasBlocklist:
                 for e in self._entries.values()
             ],
         }
-        Path(path).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        destination = Path(path)
+        contents = json.dumps(payload, indent=2)
+        temporary_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=destination.parent,
+                prefix=".alias-blocklist-",
+                suffix=".tmp",
+                delete=False,
+            ) as temporary:
+                temporary_path = Path(temporary.name)
+                temporary.write(contents)
+            os.replace(temporary_path, destination)
+        except BaseException:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
+            raise
 
 
 def load_seed_blocklist() -> AliasBlocklist:
