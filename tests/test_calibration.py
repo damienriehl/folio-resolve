@@ -6,6 +6,8 @@ Samples here are synthetic (score, verdict) pairs shaped like recorded per-tag v
 
 from __future__ import annotations
 
+from itertools import permutations
+
 import pytest
 
 from folio_resolve import CalibrationSample, ScoreCalibration
@@ -82,6 +84,30 @@ def test_fit_is_order_independent() -> None:
     assert [forward.probability(s) for s in (0, 30, 60, 85, 100)] == [
         backward.probability(s) for s in (0, 30, 60, 85, 100)
     ]
+
+
+@pytest.mark.parametrize(
+    ("tied_verdicts", "neighbors", "weak_start"),
+    [
+        pytest.param(("wrong", "correct"), [], 40, id="mixed-tie"),
+        # The four observations pool to 2/4. Averaging the score means gives 1/3.
+        pytest.param(
+            ("wrong", "correct", "correct"),
+            [CalibrationSample(60, "wrong")],
+            60,
+            id="weighted-neighbor",
+        ),
+    ],
+)
+def test_fit_pools_tied_scores_in_any_order(
+    tied_verdicts: tuple[str, ...], neighbors: list[CalibrationSample], weak_start: float
+) -> None:
+    for verdicts in permutations(tied_verdicts):
+        tied = [CalibrationSample(40, verdict) for verdict in verdicts]
+        cal = ScoreCalibration.fit([*tied, *neighbors, CalibrationSample(90, "correct")])
+
+        assert [cal.probability(score) for score in (40, 60, 90)] == [0.5, 0.5, 1.0], verdicts
+        assert cal.weak_band_bounds() == (weak_start, 90), verdicts
 
 
 def test_probability_is_monotone_across_the_scale(cal: ScoreCalibration) -> None:

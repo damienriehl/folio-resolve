@@ -435,18 +435,13 @@ def test_calibration_samples_are_ordered_deterministically_and_labelled_by_gold(
     assert sum(1 for sample in samples if sample.verdict == "correct") == 5  # f-5's gold is absent
     scores = [sample.score for sample in samples]
     assert scores == sorted(scores)
-    # Within a tied score the positives come first, so pool-adjacent-violators collapses the
-    # block to its true mean instead of leaving a trailing 1.0 step that ``probability`` would
-    # read as certainty.
+    # Within a tied score the positives come first in the returned sample list.
     tied = [sample.verdict for sample in samples if sample.score == 70.0]
     assert tied == ["correct", "wrong"]
 
 
 def test_a_tied_score_block_calibrates_to_its_mean_not_its_last_sample() -> None:
-    # t-1 (wrong) precedes t-2 (correct) in item-id order, so the *natural* order of the tied
-    # block at score 50.0 is [0, 1] — which does not violate monotonicity and would survive as two
-    # separate steps, leaving ``probability(50.0) == 1.0``. Only the (score, -target) re-ordering
-    # pools the block to its true mean.
+    # Two candidates at score 50.0 have opposite verdicts. Their fitted mean is 0.5.
     cache = {
         "t-1": (RawCandidate(iri="X1", label="X1", score=50.0),),
         "t-2": (RawCandidate(iri="G1", label="G1", score=50.0),),

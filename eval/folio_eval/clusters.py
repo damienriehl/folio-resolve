@@ -646,13 +646,8 @@ def calibration_samples(
 ) -> list[CalibrationSample]:
     """``(raw score, correct?)`` pairs from the raw ranked lists -- KTD2's fitting dataset.
 
-    Sorted by ``(score asc, target desc)`` on purpose. ``ScoreCalibration.fit`` sorts by score
-    with a *stable* sort and then runs pool-adjacent-violators, so the order of tied scores
-    decides the fit: ``[0, 1]`` at one score does not violate monotonicity and survives as two
-    separate steps (the later one wins in ``probability()``), whereas ``[1, 0]`` pools to the
-    correct mean. Feeding descending targets within each tied score therefore makes the fit both
-    *correct* (every tied block collapses to its true mean) and *deterministic* (independent of
-    dict iteration order, per KTD7).
+    The returned samples are sorted by ascending score and descending target for deterministic
+    ordering. ``ScoreCalibration.fit`` pools tied scores regardless of verdict order.
     """
     samples: list[tuple[float, float, str]] = []
     for item_id in sorted(ranked_by_item):
