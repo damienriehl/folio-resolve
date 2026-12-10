@@ -54,7 +54,6 @@ class NGramIndex(Generic[Payload]):
         noun: Callable[[Payload], bool] | None = None,
         content_word: Callable[[str], bool] | None = None,
     ) -> list[IndexMatch[Payload]]:
-        tokens = tokenize(text)
         region_starts: list[int] = []
         region_max_ends: list[int] = []
         if regions is not None:
@@ -63,8 +62,20 @@ class NGramIndex(Generic[Payload]):
                 region_max_ends.append(
                     max(region_max_ends[-1], end) if region_max_ends else end
                 )
+            if not region_starts:
+                return []
+        tokens = tokenize(text)
         matches: list[IndexMatch[Payload]] = []
         for i, first in enumerate(tokens):
+            region_end = None
+            if region_starts:
+                # The prefix maximum is the end of one region that can cover this start.
+                region_index = bisect_right(region_starts, first.start) - 1
+                if region_index < 0:
+                    continue
+                region_end = region_max_ends[region_index]
+                if first.end > region_end:
+                    continue
             # Source offsets are monotone. A shared source character with the
             # preceding/following word means the match cuts through its expansion.
             # Peripheral punctuation and gaps produce no word tokens to cover.
@@ -74,6 +85,8 @@ class NGramIndex(Generic[Payload]):
             has_content = False
             for length in range(1, min(self.max_length, len(tokens) - i) + 1):
                 last = tokens[i + length - 1]
+                if region_end is not None and last.end > region_end:
+                    break
                 if length > 1:
                     key = (*key, last.gap_before, last.key)
                 has_content = has_content or (
@@ -84,12 +97,6 @@ class NGramIndex(Generic[Payload]):
                         else content_word(last.key)
                     )
                 )
-                if regions is not None:
-                    # Among regions starting by this span, one original region
-                    # must reach its end; adjacent regions cannot be combined.
-                    region_index = bisect_right(region_starts, first.start) - 1
-                    if region_index < 0 or region_max_ends[region_index] < last.end:
-                        continue
                 if not has_content:
                     continue
                 if i + length < len(tokens) and tokens[i + length].start < last.end:
