@@ -125,12 +125,57 @@ def test_fixture_content_hash_and_recompression(tmp_path):
     recompressed = tmp_path / "again.gz"
     recompressed.write_bytes(gzip.compress(content, compresslevel=1, mtime=0))
     assert verify_lexicon(recompressed, manifest).content_sha256 == expected
-    modified = content.replace(b"good faith", b"bad faith!")
+    modified = b"\n".join(content.splitlines()[1:]) + b"\n"
     recompressed.write_bytes(gzip.compress(modified, mtime=0))
     actual = hashlib.sha256(modified).hexdigest()
-    with pytest.raises(ValueError) as exc:
-        load_lexicon(recompressed, manifest)
-    assert expected in str(exc.value) and actual in str(exc.value)
+    for read_lexicon in (verify_lexicon, load_lexicon):
+        with pytest.raises(ValueError, match="Lexicon digest mismatch") as exc:
+            read_lexicon(recompressed, manifest)
+        assert expected in str(exc.value) and actual in str(exc.value)
+
+
+def test_fixture_row_count_matches_manifest():
+    artifact = FIXTURES / "opengloss-mini.jsonl.gz"
+    manifest = FIXTURES / "opengloss-mini.manifest.json"
+    count = len(gzip.decompress(artifact.read_bytes()).splitlines())
+    assert verify_lexicon(artifact, manifest).row_count == count
+    assert load_lexicon(artifact, manifest).manifest.row_count == count
+
+
+@pytest.fixture
+def wrong_row_count_manifest(tmp_path):
+    data = json.loads((FIXTURES / "opengloss-mini.manifest.json").read_text())
+    count = data["row_count"]
+    data["row_count"] = count + 1
+    manifest = tmp_path / "wrong-count.json"
+    manifest.write_text(json.dumps(data), encoding="utf-8")
+    return manifest, f"Lexicon row count mismatch: expected {count + 1}, actual {count}"
+
+
+@pytest.mark.parametrize("read_lexicon", [verify_lexicon, load_lexicon])
+def test_row_count_mismatch_rejected(read_lexicon, wrong_row_count_manifest):
+    manifest, error = wrong_row_count_manifest
+    with pytest.raises(ValueError, match=error):
+        read_lexicon(FIXTURES / "opengloss-mini.jsonl.gz", manifest)
+
+
+def test_cli_verify_row_count_mismatch_exits_nonzero(wrong_row_count_manifest):
+    manifest, error = wrong_row_count_manifest
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "folio_resolve.spans.lexicon",
+            "verify",
+            str(FIXTURES / "opengloss-mini.jsonl.gz"),
+            str(manifest),
+        ],
+        cwd=Path(__file__).resolve().parents[2] / "src",
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0, result.stdout
+    assert error in result.stderr
 
 
 def test_fixture_contains_all_senses_and_required_headwords():

@@ -80,7 +80,9 @@ class OpenGlossLexicon:
         return any(sense.pos.casefold() not in FUNCTION_POS for sense in senses)
 
 
-def _read_verified(artifact: str | Path, manifest: str | Path) -> tuple[bytes, LexiconManifest]:
+def _read_verified_rows(
+    artifact: str | Path, manifest: str | Path
+) -> tuple[list[bytes], LexiconManifest]:
     metadata = LexiconManifest.model_validate_json(Path(manifest).read_bytes())
     content = gzip.decompress(Path(artifact).read_bytes())
     actual = hashlib.sha256(content).hexdigest()
@@ -89,26 +91,25 @@ def _read_verified(artifact: str | Path, manifest: str | Path) -> tuple[bytes, L
             f"Lexicon digest mismatch for {Path(artifact).name}: "
             f"expected {metadata.content_sha256}, actual {actual}"
         )
-    return content, metadata
+    rows = content.splitlines()
+    if len(rows) != metadata.row_count:
+        raise ValueError(
+            f"Lexicon row count mismatch: expected {metadata.row_count}, actual {len(rows)}"
+        )
+    return rows, metadata
 
 
 def verify_lexicon(artifact: str | Path, manifest: str | Path) -> LexiconManifest:
-    """Verify the uncompressed content, independent of gzip encoding."""
-    return _read_verified(artifact, manifest)[1]
+    """Verify the content digest and row count, independent of gzip encoding."""
+    return _read_verified_rows(artifact, manifest)[1]
 
 
 def load_lexicon(artifact: str | Path, manifest: str | Path) -> OpenGlossLexicon:
-    content, metadata = _read_verified(artifact, manifest)
+    rows, metadata = _read_verified_rows(artifact, manifest)
     grouped: dict[tuple[str, ...], list[Sense]] = {}
-    count = 0
-    for line in content.splitlines():
+    for line in rows:
         sense = Sense(**json.loads(line))
         grouped.setdefault(normalize(sense.headword), []).append(sense)
-        count += 1
-    if count != metadata.row_count:
-        raise ValueError(
-            f"Lexicon row count mismatch: expected {metadata.row_count}, actual {count}"
-        )
     return OpenGlossLexicon(
         metadata,
         MappingProxyType(
