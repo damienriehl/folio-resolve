@@ -76,6 +76,17 @@ def test_cascade_promote() -> None:
     assert all(a.primary_iri == "R-new" for a in anns)
 
 
+def test_cascade_promote_same_iri_is_a_noop() -> None:
+    ann = _ann("R-old", 0, 1, "x")
+    ann.concepts.append(ConceptTag(iri="R-new", label="new"))
+    reject(ann, comment="wrong concept")
+    before = ann.model_copy(deep=True)
+
+    for _ in range(2):
+        assert cascade_promote([ann], old_iri="R-old", new_iri="R-old") == []
+        assert ann == before
+
+
 def test_cascade_promote_clears_dismissal_after_bulk_reject() -> None:
     matches = [_ann("R-old", 0, 1, "x"), _ann("R-old", 2, 3, "y")]
     missing_replacement = _ann("R-old", 4, 5, "z")
