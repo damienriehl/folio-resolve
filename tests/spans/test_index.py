@@ -1,5 +1,6 @@
 import pytest
 
+from folio_resolve.spans import index as span_index
 from folio_resolve.spans.index import NGramIndex
 
 
@@ -94,6 +95,41 @@ def test_region_filter_matches_brute_force_containment(regions):
         assert not any((hit.start, hit.end) == (6, 19) for hit in hits)
 
 
+def test_narrow_region_bounds_candidate_token_reads(monkeypatch):
+    words = ["alpha", "bravo", *(f"term{i}" for i in range(62))]
+    text = " ".join(words)
+    window = "alpha bravo"
+    idx = index(window, "bravo", *(" ".join(words[:length]) for length in (16, 32, 64)))
+    token_reads = 0
+
+    class CountingTokens(list):
+        def __getitem__(self, position):
+            nonlocal token_reads
+            token_reads += 1
+            return super().__getitem__(position)
+
+    tokens = CountingTokens(span_index.tokenize(text))
+    monkeypatch.setattr(span_index, "tokenize", lambda text: tokens)
+
+    hits = idx.lookup(text, regions=[(0, len(window))])
+
+    assert [(hit.start, hit.end, hit.payloads) for hit in hits] == [
+        (0, len(window), (window,)),
+        (len("alpha "), len(window), ("bravo",)),
+    ]
+    # Allow one left-boundary read per token and a fixed number of reads for
+    # candidates, right-boundary checks, and the first crossing of the window.
+    assert token_reads <= len(words) + 8
+
+
+def test_empty_regions_skip_tokenization(monkeypatch):
+    idx = index("alpha")
+    monkeypatch.setattr(span_index, "tokenize", lambda text: pytest.fail("tokenized empty scope"))
+
+    assert idx.lookup("alpha", regions=[]) == []
+    assert idx.lookup("alpha", regions=iter(())) == []
+
+
 def test_function_words_empty_and_nonmatches():
     idx = index("of", "the", "of the", "good faith")
     assert idx.lookup("of the") == []
@@ -143,3 +179,4 @@ def test_partial_source_expansions_are_not_matches(surface, labels):
 def test_complete_fraction_expansion_survives_competing_partial_keys():
     idx = index("½", "1", "2", "½ interest", "1 interest", "2 interest")
     assert [hit.payloads for hit in idx.lookup("½ interest")] == [("½ interest",), ("½",)]
+    assert [hit.payloads for hit in idx.lookup("½ interest", regions=[(0, 1)])] == [("½",)]
