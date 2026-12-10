@@ -12,7 +12,7 @@ import gzip
 import hashlib
 import importlib
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -30,6 +30,7 @@ PINNED_SHA256 = {
     "data/train-00002.parquet": "ddfd0bd844634b605e52189ae8972c2972266772fd9fd1a306e1115f21ab5dec",
 }
 COLUMNS = ["sense_id", "headword", "pos", "sense_index", "domain", "tier", "source", "gloss"]
+_SENSE_FIELDS = frozenset(COLUMNS)
 FUNCTION_POS = frozenset(
     {
         "determiner",
@@ -80,36 +81,88 @@ class OpenGlossLexicon:
         return any(sense.pos.casefold() not in FUNCTION_POS for sense in senses)
 
 
-def _read_verified_rows(
-    artifact: str | Path, manifest: str | Path
-) -> tuple[list[bytes], LexiconManifest]:
-    metadata = LexiconManifest.model_validate_json(Path(manifest).read_bytes())
-    content = gzip.decompress(Path(artifact).read_bytes())
-    actual = hashlib.sha256(content).hexdigest()
+def _decode_row(line: bytes) -> tuple[tuple[str, ...], Sense]:
+    try:
+        row = json.loads(line.decode("utf-8"))
+    except UnicodeDecodeError as exc:
+        raise ValueError("invalid UTF-8") from exc
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("invalid JSON") from exc
+    if not isinstance(row, dict):
+        raise ValueError("expected a JSON object")
+    if missing := _SENSE_FIELDS - row.keys():
+        raise ValueError(f"missing fields: {', '.join(sorted(missing))}")
+    if unexpected := row.keys() - _SENSE_FIELDS:
+        raise ValueError(f"unexpected fields: {', '.join(sorted(unexpected))}")
+
+    if type(row["sense_index"]) is not int:
+        raise ValueError("sense_index must be an integer")
+    for field in COLUMNS:
+        value = row[field]
+        if field == "sense_index" or (field == "domain" and value is None):
+            continue
+        if not isinstance(value, str):
+            expected = "a string or null" if field == "domain" else "a string"
+            raise ValueError(f"{field} must be {expected}")
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError(f"{field} contains invalid Unicode") from exc
+
+    if not any(char.isprintable() and not char.isspace() for char in row["sense_id"]):
+        raise ValueError("sense_id must contain readable text")
+    key = normalize(row["headword"])
+    if not key:
+        raise ValueError("headword must contain a usable lookup token")
+    return key, Sense(**row)
+
+
+def _read_verified_senses(
+    artifact: str | Path, metadata: LexiconManifest
+) -> Iterator[tuple[tuple[str, ...], Sense]]:
+    digest = hashlib.sha256()
+    count = 0
+    row_error: ValueError | None = None
+    with gzip.open(artifact, "rb") as content:
+        for count, line in enumerate(content, 1):
+            digest.update(line)
+            # Finish the integrity checks before reporting the first row error.
+            if row_error is not None:
+                continue
+            try:
+                record = _decode_row(line)
+            except ValueError as exc:
+                row_error = ValueError(f"Lexicon row {count}: {exc}")
+            else:
+                yield record
+
+    actual = digest.hexdigest()
     if actual != metadata.content_sha256:
         raise ValueError(
             f"Lexicon digest mismatch for {Path(artifact).name}: "
             f"expected {metadata.content_sha256}, actual {actual}"
         )
-    rows = content.splitlines()
-    if len(rows) != metadata.row_count:
+    if count != metadata.row_count:
         raise ValueError(
-            f"Lexicon row count mismatch: expected {metadata.row_count}, actual {len(rows)}"
+            f"Lexicon row count mismatch: expected {metadata.row_count}, actual {count}"
         )
-    return rows, metadata
+    if row_error is not None:
+        raise row_error
 
 
 def verify_lexicon(artifact: str | Path, manifest: str | Path) -> LexiconManifest:
-    """Verify the content digest and row count, independent of gzip encoding."""
-    return _read_verified_rows(artifact, manifest)[1]
+    """Verify the uncompressed digest, row count, and runtime sense records."""
+    metadata = LexiconManifest.model_validate_json(Path(manifest).read_bytes())
+    for _ in _read_verified_senses(artifact, metadata):
+        pass
+    return metadata
 
 
 def load_lexicon(artifact: str | Path, manifest: str | Path) -> OpenGlossLexicon:
-    rows, metadata = _read_verified_rows(artifact, manifest)
+    metadata = LexiconManifest.model_validate_json(Path(manifest).read_bytes())
     grouped: dict[tuple[str, ...], list[Sense]] = {}
-    for line in rows:
-        sense = Sense(**json.loads(line))
-        grouped.setdefault(normalize(sense.headword), []).append(sense)
+    for key, sense in _read_verified_senses(artifact, metadata):
+        grouped.setdefault(key, []).append(sense)
     return OpenGlossLexicon(
         metadata,
         MappingProxyType(
