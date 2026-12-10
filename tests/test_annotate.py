@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from itertools import pairwise
 from pathlib import Path
 
@@ -71,6 +72,36 @@ def test_cascade_promote() -> None:
     updated = cascade_promote(anns, old_iri="R-old", new_iri="R-new")
     assert len(updated) == 3
     assert all(a.primary_iri == "R-new" for a in anns)
+
+
+def test_cascade_promote_clears_dismissal_after_bulk_reject() -> None:
+    matches = [_ann("R-old", 0, 1, "x"), _ann("R-old", 2, 3, "y")]
+    missing_replacement = _ann("R-old", 4, 5, "z")
+    for ann in matches:
+        ann.concepts.append(ConceptTag(iri="R-new", label="new"))
+        ann.feedback.append(FeedbackItem(rating="down", comment="wrong concept"))
+    anns = [*matches, missing_replacement]
+    assert bulk_reject(anns, folio_iri="R-old", comment="homonym sweep") == [
+        ann.id for ann in anns
+    ]
+    rejected = [ann.model_copy(deep=True) for ann in matches]
+    skipped = missing_replacement.model_copy(deep=True)
+
+    assert cascade_promote(anns, old_iri="R-old", new_iri="R-new") == matches
+
+    for ann, before in zip(matches, rejected, strict=True):
+        assert before.dismissed_at is not None
+        assert ann.state == "confirmed"
+        assert ann.dismissed_at is None
+        assert [tag.iri for tag in ann.concepts] == ["R-new", "R-old"]
+        assert ann.feedback == before.feedback
+        assert ann.lineage[:-2] == before.lineage
+        assert [event.action for event in ann.lineage[-2:]] == ["user_promotion"] * 2
+        assert [event.detail for event in ann.lineage[-2:]] == [
+            "promoted R-new",
+            "Cascade: R-old -> R-new",
+        ]
+    assert missing_replacement == skipped
 
 
 def test_bulk_reject() -> None:
@@ -190,9 +221,14 @@ def test_restore_clears_stale_feedback() -> None:
     # Feedback was given against the rejected reading; restoring invalidates it.
     ann = _ann("R1", 0, 5, "court")
     ann.feedback.append(FeedbackItem(rating="down", comment="bad"))
-    reject(ann)
+    reject(ann, comment="wrong sense")
+    rejection = ann.lineage[-1].model_copy(deep=True)
     restore(ann)
+    assert ann.state == "confirmed"
+    assert ann.dismissed_at is None
     assert ann.feedback == []
+    assert ann.lineage[:-1] == [rejection]
+    assert ann.lineage[-1].action == "user_restored"
 
 
 def test_the_lineage_accumulates_rather_than_replacing() -> None:
@@ -203,15 +239,34 @@ def test_the_lineage_accumulates_rather_than_replacing() -> None:
     assert [e.action for e in ann.lineage] == ["user_rejected", "user_restored", "user_rejected"]
 
 
-def test_promote_confirms_and_preserves_the_other_candidates() -> None:
+@pytest.mark.parametrize(
+    ("index", "ordered_iris"),
+    [(0, ["R1", "R2", "R3"]), (2, ["R3", "R1", "R2"])],
+)
+def test_promote_confirms_and_preserves_the_review_history(
+    index: int, ordered_iris: list[str]
+) -> None:
     ann = Annotation(
         span=Span(start=0, end=3, text="law"),
         concepts=[ConceptTag(iri="R1", label="A"), ConceptTag(iri="R2", label="B"), ConceptTag(iri="R3", label="C")],
     )
-    promote(ann, 2)
-    assert [c.iri for c in ann.concepts] == ["R3", "R1", "R2"]
+    ann.feedback.append(FeedbackItem(rating="down", comment="wrong concept"))
+    reject(ann, comment="wrong sense")
+    before = ann.model_copy(deep=True)
+    assert before.dismissed_at is not None
+
+    assert promote(ann, index) is ann
+
+    assert [c.iri for c in ann.concepts] == ordered_iris
     assert ann.state == "confirmed"
-    assert ann.lineage[-1].detail == "promoted R3"
+    assert ann.dismissed_at is None
+    assert ann.feedback == before.feedback
+    assert ann.lineage[:-1] == before.lineage
+    assert ann.lineage[-1].action == "user_promotion"
+    assert ann.lineage[-1].detail == f"promoted {ordered_iris[0]}"
+    payload = ann.model_dump_json()
+    assert json.loads(payload)["dismissed_at"] is None
+    assert Annotation.model_validate_json(payload) == ann
 
 
 def test_promoting_the_current_primary_is_a_no_op_reorder() -> None:
@@ -230,9 +285,12 @@ def test_promote_rejects_an_out_of_range_index(index: int) -> None:
         span=Span(start=0, end=3, text="law"),
         concepts=[ConceptTag(iri="R1", label="A"), ConceptTag(iri="R2", label="B")],
     )
+    ann.feedback.append(FeedbackItem(rating="down", comment="wrong concept"))
+    reject(ann, comment="wrong sense")
+    before = ann.model_copy(deep=True)
     with pytest.raises(IndexError, match="out of range"):
         promote(ann, index)
-    assert [c.iri for c in ann.concepts] == ["R1", "R2"]  # untouched
+    assert ann == before
 
 
 def test_promote_on_a_concept_less_annotation_raises() -> None:

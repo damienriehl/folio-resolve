@@ -30,12 +30,13 @@ def restore(annotation: Annotation) -> Annotation:
 
 
 def promote(annotation: Annotation, concept_index: int) -> Annotation:
-    """Swap a backup concept to primary (index 0)."""
+    """Move the selected concept to primary and confirm the annotation."""
     if not 0 <= concept_index < len(annotation.concepts):
         raise IndexError(f"concept_index {concept_index} out of range")
     concept = annotation.concepts.pop(concept_index)
     annotation.concepts.insert(0, concept)
     annotation.state = "confirmed"
+    annotation.dismissed_at = None
     annotation.lineage.append(
         StageEvent(stage="user", action="user_promotion", detail=f"promoted {concept.iri}")
     )
