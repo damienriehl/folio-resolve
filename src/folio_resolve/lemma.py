@@ -161,9 +161,9 @@ def load_lemma_cache(cache_dir: str | Path, ontology_hash: str) -> LemmaMap | No
     try:
         if path.exists():
             data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
+            if isinstance(data, dict) and all(isinstance(value, str) for value in data.values()):
                 logger.info("Loaded %d label lemmas from cache %s", len(data), path.name)
-                return {str(k): str(v) for k, v in data.items()}
+                return data
     except Exception:
         logger.debug("Lemma cache load failed for %s", path, exc_info=True)
     return None

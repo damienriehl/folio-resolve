@@ -7,6 +7,7 @@ All tests inject a fake lemmatizer so the suite never needs spaCy or a model dow
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -156,6 +157,46 @@ class TestLemmaCache:
     def test_corrupt_cache_is_a_miss(self, tmp_path: Path) -> None:
         (tmp_path / f"lemmas_h_v{LEMMA_VERSION}.json").write_text("{not json", encoding="utf-8")
         assert load_lemma_cache(tmp_path, "h") is None
+
+    @pytest.mark.parametrize("value", [None, 42, True, ["motion"], {"lemma": "motion"}])
+    def test_non_string_cache_value_is_a_miss(self, tmp_path: Path, value: object) -> None:
+        path = tmp_path / f"lemmas_h_v{LEMMA_VERSION}.json"
+        path.write_text(json.dumps({"agreements": "agreement", "motions": value}), encoding="utf-8")
+
+        assert load_lemma_cache(tmp_path, "h") is None
+
+    def test_augment_repairs_cache_with_non_string_value(
+        self, labels: dict[str, LabelInfo], tmp_path: Path
+    ) -> None:
+        path = tmp_path / f"lemmas_h_v{LEMMA_VERSION}.json"
+        path.write_text(json.dumps({"agreements": None, "motions": "stale"}), encoding="utf-8")
+
+        augmented = augment_labels(
+            labels, lemmatize=fake_lemmatize, cache_dir=tmp_path, ontology_hash="h"
+        )
+        ruler = FOLIOEntityRuler()
+        ruler.load_patterns(augmented)
+        matches = ruler.find_matches("The parties signed the agreement.")
+
+        assert [(match.entity_id, match.match_type) for match in matches] == [
+            ("R-agreements", "lemma_preferred")
+        ]
+        assert json.loads(path.read_text(encoding="utf-8")) == {
+            "agreements": "agreement",
+            "motions": "motion",
+            "auctions": "auction",
+        }
+
+    def test_empty_cache_is_a_hit(self, labels: dict[str, LabelInfo], tmp_path: Path) -> None:
+        save_lemma_cache(tmp_path, "h", {})
+        assert load_lemma_cache(tmp_path, "h") == {}
+
+        def unexpected_lemmatize(words: list[str]) -> list[str]:
+            pytest.fail("an empty cache should be used")
+
+        assert augment_labels(
+            labels, lemmatize=unexpected_lemmatize, cache_dir=tmp_path, ontology_hash="h"
+        ) == labels
 
     def test_augment_writes_then_reads_cache(
         self, labels: dict[str, LabelInfo], tmp_path: Path
