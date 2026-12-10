@@ -46,7 +46,10 @@ def promote(annotation: Annotation, concept_index: int) -> Annotation:
 def cascade_promote(
     annotations: list[Annotation], *, old_iri: str, new_iri: str
 ) -> list[Annotation]:
-    """Promote ``new_iri`` over ``old_iri`` across every annotation where both are present."""
+    """Promote ``new_iri`` over ``old_iri`` where both are present. Equal IRIs are a no-op."""
+    if old_iri == new_iri:
+        return []
+
     updated: list[Annotation] = []
     for ann in annotations:
         if ann.primary_iri != old_iri:
