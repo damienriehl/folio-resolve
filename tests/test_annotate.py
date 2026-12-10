@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from itertools import pairwise
 from pathlib import Path
+from random import Random
 
 import pytest
 
@@ -12,6 +13,7 @@ from folio_resolve.annotate import (
     Annotation,
     ConceptTag,
     FeedbackItem,
+    RenderedSegment,
     Span,
     StageEvent,
     TagVerdict,
@@ -457,6 +459,100 @@ def test_segments_partition_the_text_exactly() -> None:
     assert "".join(s.text for s in segments) == text
     for a, b in pairwise(segments):
         assert a.end == b.start
+
+
+def _reference_render_segments(
+    text: str, annotations: list[Annotation]
+) -> list[RenderedSegment]:
+    boundaries = {0, len(text)}
+    for ann in annotations:
+        boundaries.update((max(0, ann.span.start), min(len(text), ann.span.end)))
+
+    segments = []
+    for start, end in pairwise(sorted(p for p in boundaries if 0 <= p <= len(text))):
+        winners: dict[str, tuple[Annotation, float]] = {}
+        for ann in annotations:
+            if not (ann.span.start <= start and end <= ann.span.end):
+                continue
+            iri = ann.primary_iri or f"__no_iri_{ann.id}"
+            confidence = ann.concepts[0].confidence if ann.concepts else 0.0
+            previous = winners.get(iri)
+            if previous is None or confidence > (previous[1] if previous[0].concepts else -1.0):
+                winners[iri] = (ann, confidence)
+        ranked = sorted(winners.values(), key=lambda winner: winner[1], reverse=True)
+        segments.append(RenderedSegment(start, end, text[start:end], tuple(a.id for a, _ in ranked)))
+    return segments
+
+
+def test_render_segments_matches_reference_at_boundaries_and_confidence_ties() -> None:
+    text = "abcdefghijklmnop"
+    weak = _ann("R-a", 3, 9, "", conf=0.4)
+    other = _ann("R-b", -3, 8, "", conf=0.9)
+    winner = _ann("R-a", 1, 9, "", conf=0.9)
+    tied = _ann("R-a", -2, 9, "", conf=0.9)
+    annotations = [
+        weak,
+        other,
+        winner,
+        tied,
+        _ann("R-adjacent", 8, 9, ""),
+        _ann("R-left", -5, -1, ""),
+        _ann("R-right", 18, 20, ""),
+        _ann("R-clipped", 12, 20, ""),
+        _ann("R-point", 14, 14, ""),
+        _ann("R-reversed", 13, 11, ""),
+        Annotation(span=Span(start=13, end=15, text="")),
+    ]
+
+    segments = render_segments(text, annotations)
+
+    assert segments == _reference_render_segments(text, annotations)
+    by_span = {(segment.start, segment.end): segment.annotation_ids for segment in segments}
+    assert by_span[1, 3] == (other.id, winner.id)
+    assert by_span[3, 8] == (winner.id, other.id)
+    assert by_span[9, 11] == ()
+
+
+def test_render_segments_matches_reference_for_seeded_overlaps() -> None:
+    rng = Random(20261210)
+    text = "abcdefghijklmnopqrstuvwxyz"
+    for _ in range(30):
+        annotations = [
+            _ann(
+                rng.choice(("R-a", "R-b", "R-c", "")),
+                start,
+                start + rng.randint(-3, 15),
+                "",
+                conf=rng.choice((0.0, 0.5, 0.9)),
+            )
+            for start in (rng.randint(-5, len(text) + 5) for _ in range(20))
+        ]
+        assert render_segments(text, annotations) == _reference_render_segments(text, annotations)
+
+
+def test_render_segments_reads_spans_once_per_annotation_in_sparse_document(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    count = 2_000
+    annotations = [_ann(f"R-{i}", 2 * i, 2 * i + 1, "x") for i in range(count)]
+    span_reads = 0
+    get_attribute = Annotation.__getattribute__
+
+    def count_span_reads(annotation: Annotation, name: str) -> object:
+        nonlocal span_reads
+        if name == "span":
+            span_reads += 1
+        return get_attribute(annotation, name)
+
+    monkeypatch.setattr(Annotation, "__getattribute__", count_span_reads)
+
+    segments = render_segments("x." * count, annotations)
+
+    assert len(segments) == 2 * count
+    for i, annotation in enumerate(annotations):
+        assert segments[2 * i] == RenderedSegment(2 * i, 2 * i + 1, "x", (annotation.id,))
+        assert segments[2 * i + 1] == RenderedSegment(2 * i + 1, 2 * i + 2, ".", ())
+    assert span_reads <= 2 * count
 
 
 def test_rendered_segments_are_hashable_value_objects() -> None:
