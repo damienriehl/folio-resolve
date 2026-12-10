@@ -12,6 +12,8 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 
+_Output = tuple[str, int, dict[str, object]]  # Original pattern, lowercase width, value.
+
 
 @dataclass
 class MatchResult:
@@ -26,12 +28,12 @@ class _Node:
     children: dict[str, _Node] = field(default_factory=dict)
     fail: _Node | None = None
     # Patterns ending exactly at this node. Owned by `add_pattern`; never touched by `build`.
-    outputs: list[tuple[str, dict[str, object]]] = field(default_factory=list)
+    outputs: list[_Output] = field(default_factory=list)
     # `outputs` plus everything reachable through the failure link, recomputed from scratch on
     # every `build`. Keeping the two apart is what makes `build` idempotent: folding the failure
     # chain into `outputs` in place meant a second `build` re-folded the already-folded lists and
     # grew them superlinearly (10 -> 20 -> 35 -> 56 entries over four rebuilds).
-    all_outputs: list[tuple[str, dict[str, object]]] = field(default_factory=list)
+    all_outputs: list[_Output] = field(default_factory=list)
 
 
 def _is_word_boundary(text: str, pos: int) -> bool:
@@ -62,7 +64,7 @@ class AhoCorasickMatcher:
         node = self._root
         for ch in key:
             node = node.children.setdefault(ch, _Node())
-        node.outputs.append((pattern, value or {}))
+        node.outputs.append((pattern, len(key), value or {}))
         self._pattern_count += 1
         self._built = False
 
@@ -99,6 +101,7 @@ class AhoCorasickMatcher:
     def search(self, text: str, *, case_sensitive: bool = False) -> list[MatchResult]:
         """Find every pattern occurrence in ``text``, word-boundary validated.
 
+        Match offsets index the original text even when lowercasing expands a character.
         ``case_sensitive=True`` keeps only hits whose matched slice equals the pattern as it was
         registered. The automaton itself is always walked case-insensitively: patterns are keyed
         lowercase by :meth:`add_pattern`, so the previous approach — walking the *original*-cased
@@ -109,24 +112,39 @@ class AhoCorasickMatcher:
             self.build()
 
         search_text = text.lower()
+        source_boundaries: list[int] | None = None
+        if len(search_text) != len(text):
+            # Use each character's lowercase width to map boundaries. Keep the whole-string
+            # lowercase for the trie walk because casing can depend on context (e.g. final sigma).
+            source_boundaries = [-1] * (len(search_text) + 1)
+            source_boundaries[0] = 0
+            search_offset = 0
+            for source_end, ch in enumerate(text, start=1):
+                search_offset += len(ch.lower())
+                source_boundaries[search_offset] = source_end
+
         raw: list[MatchResult] = []
         node = self._root
-        for end_idx, ch in enumerate(search_text):
+        for search_end, ch in enumerate(search_text, start=1):
             while node is not self._root and ch not in node.children:
                 assert node.fail is not None
                 node = node.fail
             node = node.children.get(ch, self._root)
-            for pattern, value in node.all_outputs:
-                start_idx = end_idx - len(pattern) + 1
-                if not _is_word_boundary(search_text, start_idx - 1):
+            for pattern, key_length, value in node.all_outputs:
+                start_idx = search_end - key_length
+                end_idx = search_end
+                if source_boundaries is not None:
+                    start_idx = source_boundaries[start_idx]
+                    end_idx = source_boundaries[end_idx]
+                    if start_idx == -1 or end_idx == -1:
+                        continue  # The hit cuts through a source character's expansion.
+                if not _is_word_boundary(text, start_idx - 1):
                     continue
-                if not _is_word_boundary(search_text, end_idx + 1):
+                if not _is_word_boundary(text, end_idx):
                     continue
-                if case_sensitive and text[start_idx : end_idx + 1] != pattern:
+                if case_sensitive and text[start_idx:end_idx] != pattern:
                     continue
-                raw.append(
-                    MatchResult(pattern=pattern, start=start_idx, end=end_idx + 1, value=value)
-                )
+                raw.append(MatchResult(pattern=pattern, start=start_idx, end=end_idx, value=value))
         return self._resolve_overlaps(raw)
 
     def _resolve_overlaps(self, matches: list[MatchResult]) -> list[MatchResult]:

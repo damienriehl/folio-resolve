@@ -152,6 +152,48 @@ def test_pattern_count_tracks_additions() -> None:
 # -- case handling -------------------------------------------------------
 
 
+def test_match_after_expanding_lowercase_uses_source_offsets() -> None:
+    m = AhoCorasickMatcher()
+    m.add_pattern("court")
+    text = "İ court"
+    hits = m.search(text)
+    assert [(hit.start, hit.end) for hit in hits] == [(2, 7)]
+    assert text[hits[0].start : hits[0].end] == "court"
+
+
+def test_word_boundary_after_expanding_lowercase_uses_source_character() -> None:
+    m = AhoCorasickMatcher()
+    m.add_pattern("court")
+    assert m.search("İcourt") == []
+
+
+def test_pattern_with_expanding_lowercase_matches_both_source_spellings() -> None:
+    m = AhoCorasickMatcher()
+    m.add_pattern("İstanbul")
+    for spelling in ("İstanbul", "i\u0307stanbul"):
+        text = f"({spelling})"
+        hits = m.search(text)
+        assert [(hit.pattern, hit.start, hit.end) for hit in hits] == [
+            ("İstanbul", 1, len(text) - 1)
+        ]
+        assert text[hits[0].start : hits[0].end] == spelling
+
+
+def test_match_does_not_split_a_lowercase_expansion() -> None:
+    m = AhoCorasickMatcher()
+    m.add_patterns({"i": {}, "\u0307": {}})
+    assert m.search("İ") == []
+
+
+def test_case_sensitive_match_after_expanding_lowercase_uses_original_slice() -> None:
+    m = AhoCorasickMatcher()
+    m.add_pattern("Court")
+    text = "İ court and İ Court."
+    hits = m.search(text, case_sensitive=True)
+    assert [(hit.start, hit.end) for hit in hits] == [(14, 19)]
+    assert text[hits[0].start : hits[0].end] == "Court"
+
+
 def test_matching_is_case_insensitive_by_default_and_reports_original_offsets() -> None:
     m = AhoCorasickMatcher()
     m.add_pattern("Cross-Examination")
