@@ -119,6 +119,7 @@ def sample_rows() -> list[dict[str, Any]]:
             )
     # Blank coverage rows and the Firm-2 signal slice.
     rows.append(gold_row("blank-1", stratum="S-big", level2="G00", leaf="Blank one", blank=True))
+    rows.append(gold_row("blank-2", firm="firm2", stratum="WorkType", blank=True))
     for index in range(6):
         rows.append(
             gold_row(
@@ -259,7 +260,52 @@ def test_manifest_round_trips_and_asserts_invariants(gold_path: Path, tmp_path: 
     manifest = load_split_manifest(path, gold)
     assert manifest.gold_id == gold.gold_id
     assert manifest.slices[FROZEN_SLICE] == tuple(plan.frozen_ids)
+    assert manifest.slices[SIGNAL_SLICE] == tuple(f"f2-{index}" for index in range(6))
     assert len(manifest.slice_items(TUNE_SLICE, gold)) == len(plan.tune_ids)
+
+
+@pytest.mark.parametrize("firm1_slice", [TUNE_SLICE, FROZEN_SLICE])
+def test_manifest_rejects_swapped_firm_rows(
+    gold_path: Path, tmp_path: Path, firm1_slice: str
+) -> None:
+    gold = load_gold(gold_path)
+    manifest = build_split_manifest(build_splits(gold.scored()), gold)
+    slices: Any = manifest["slices"]
+    firm1_ids = slices[firm1_slice]["item_ids"]
+    firm2_ids = slices[SIGNAL_SLICE]["item_ids"]
+    firm1_ids[0], firm2_ids[0] = firm2_ids[0], firm1_ids[0]
+
+    path = _write_rehashed_manifest(tmp_path, manifest)
+    with pytest.raises(
+        SplitIntegrityError, match=rf"^slice {firm1_slice!r} must contain only firm1 rows$"
+    ):
+        load_split_manifest(path, gold)
+
+
+def test_manifest_rejects_firm1_row_in_signal(gold_path: Path, tmp_path: Path) -> None:
+    gold = load_gold(gold_path)
+    plan = build_splits(gold.scored())
+    manifest = build_split_manifest(plan, gold)
+    slices: Any = manifest["slices"]
+    # Substitute a Firm 1 row excluded from scoring so there is no duplicate membership.
+    slices[SIGNAL_SLICE]["item_ids"][0] = plan.excluded_surface_duplicates[0]
+
+    path = _write_rehashed_manifest(tmp_path, manifest)
+    with pytest.raises(SplitIntegrityError, match=r"^slice 'firm2' must contain only firm2 rows$"):
+        load_split_manifest(path, gold)
+
+
+def test_manifest_rejects_missing_signal_row(gold_path: Path, tmp_path: Path) -> None:
+    gold = load_gold(gold_path)
+    manifest = build_split_manifest(build_splits(gold.scored()), gold)
+    slices: Any = manifest["slices"]
+    signal = slices[SIGNAL_SLICE]
+    signal["item_ids"].pop()
+    signal["count"] = len(signal["item_ids"])
+
+    path = _write_rehashed_manifest(tmp_path, manifest)
+    with pytest.raises(SplitIntegrityError, match=r"^slice 'firm2' is missing 1 scored gold row\(s\)$"):
+        load_split_manifest(path, gold)
 
 
 def test_manifest_rejects_dual_membership(gold_path: Path) -> None:
@@ -324,3 +370,10 @@ def test_manifest_rejects_gold_it_was_not_drawn_against(gold_path: Path, tmp_pat
 def _rehash(manifest: dict[str, Any]) -> str:
     body = {key: value for key, value in manifest.items() if key != "content_sha256"}
     return sha256_text(json.dumps(body, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+
+
+def _write_rehashed_manifest(tmp_path: Path, manifest: dict[str, Any]) -> Path:
+    manifest["content_sha256"] = _rehash(manifest)
+    path = tmp_path / "split_manifest_v1.json"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    return path

@@ -545,7 +545,7 @@ class SplitManifest:
 
 
 def assert_split_invariants(manifest: Mapping[str, object], gold: GoldSet) -> None:
-    """Re-check every KTD4 invariant against the gold the run is actually about to score."""
+    """Re-check split membership and KTD4 invariants against the gold about to be scored."""
     stored_hash = str(manifest.get("content_sha256", ""))
     body = {key: value for key, value in manifest.items() if key != "content_sha256"}
     recomputed = sha256_text(json.dumps(body, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
@@ -576,6 +576,7 @@ def assert_split_invariants(manifest: Mapping[str, object], gold: GoldSet) -> No
             raise SplitIntegrityError(f"slice {name!r} has no item_ids list")
         if entry.get("count") != len(item_ids):
             raise SplitIntegrityError(f"slice {name!r} count disagrees with its item_ids length")
+        expected_firm = SIGNAL_FIRM if name == SIGNAL_SLICE else TUNE_FIRM
         for item_id in item_ids:
             key = str(item_id)
             record = by_id.get(key)
@@ -583,12 +584,24 @@ def assert_split_invariants(manifest: Mapping[str, object], gold: GoldSet) -> No
                 raise SplitIntegrityError(f"slice {name!r} names an item absent from gold: {key}")
             if record.blank:
                 raise SplitIntegrityError(f"slice {name!r} contains a blank gold row: {key}")
+            if record.firm != expected_firm:
+                raise SplitIntegrityError(f"slice {name!r} must contain only {expected_firm} rows")
             previous = membership.get(key)
             if previous is not None:
                 raise SplitIntegrityError(
                     f"item {key} appears in two slices: {previous!r} and {name!r}"
                 )
             membership[key] = name
+
+    missing_signal_count = sum(
+        membership.get(item.item_id) != SIGNAL_SLICE
+        for item in gold.scored()
+        if item.firm == SIGNAL_FIRM
+    )
+    if missing_signal_count:
+        raise SplitIntegrityError(
+            f"slice {SIGNAL_SLICE!r} is missing {missing_signal_count} scored gold row(s)"
+        )
 
     frozen = [by_id[item_id] for item_id in membership if membership[item_id] == FROZEN_SLICE]
     tune = [by_id[item_id] for item_id in membership if membership[item_id] == TUNE_SLICE]
