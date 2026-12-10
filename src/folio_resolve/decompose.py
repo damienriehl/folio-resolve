@@ -44,7 +44,7 @@ _SHARED_TAIL_WORDS = (
 
 def _split_on_conjunctions(text: str) -> list[str]:
     pattern = "|".join(re.escape(c) for c in sorted(_CONJUNCTIONS, key=len, reverse=True))
-    parts = re.split(pattern, text)
+    parts = re.split(pattern, text, flags=re.IGNORECASE)
     return [p.strip() for p in parts if p.strip()]
 
 
@@ -59,7 +59,7 @@ def _leading_shared_head(parts: list[str]) -> str | None:
 
 
 def _trailing_shared_tail(parts: list[str]) -> str | None:
-    """If the last conjunct ends with a shared-tail noun, return it (title-cased as written)."""
+    """If the last conjunct ends with a shared-tail noun, return it as written."""
     if not parts:
         return None
     last_words = parts[-1].split()
@@ -95,10 +95,12 @@ def decompose(text: str) -> list[str]:
     for i, part in enumerate(parts):
         candidate = part
         # Restore a leading shared head onto conjuncts that lack it (all but the first).
-        if head and i > 0 and not candidate.lower().startswith(head.lower()):
+        if head and i > 0 and not re.match(rf"{re.escape(head.lower())}\b", part.lower()):
             candidate = f"{head} {candidate}"
         # Restore a trailing shared tail onto conjuncts that lack it (all but the last).
-        if tail and i < len(parts) - 1 and not candidate.lower().endswith(tail.lower()):
+        if tail and i < len(parts) - 1 and not re.search(
+            rf"\b{re.escape(tail.lower())}\Z", part.lower()
+        ):
             candidate = f"{candidate} {tail}"
         if candidate not in expanded:
             expanded.append(candidate)

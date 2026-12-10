@@ -64,6 +64,13 @@ def test_decompose_is_idempotent_on_its_own_conjuncts() -> None:
         ("Discovery; Depositions", ["Discovery", "Depositions"]),
         ("Contracts, and Torts", ["Contracts", "Torts"]),
         ("Contracts, or Torts", ["Contracts", "Torts"]),
+        ("ARBITRATION AND MEDIATION", ["ARBITRATION", "MEDIATION"]),
+        ("Arbitration oR Mediation", ["Arbitration", "Mediation"]),
+        ("Mergers AnD/OR Acquisitions", ["Mergers", "Acquisitions"]),
+        ("Contracts, aNd Torts", ["Contracts", "Torts"]),
+        ("Contracts, OR Torts", ["Contracts", "Torts"]),
+        ("PROPOSED FINDINGS AND CONCLUSIONS", ["PROPOSED FINDINGS", "PROPOSED CONCLUSIONS"]),
+        ("ANTITRUST OR SECURITIES LAW", ["ANTITRUST LAW", "SECURITIES LAW"]),
     ],
 )
 def test_every_supported_conjunction_splits(text: str, expected: list[str]) -> None:
@@ -93,7 +100,16 @@ def test_a_bare_comma_is_not_a_conjunction() -> None:
 
 @pytest.mark.parametrize(
     "text",
-    ["Cross-Examination", "Litigation Defenses", "Andorra", "Sandbox", ""],
+    [
+        "Cross-Examination",
+        "Litigation Defenses",
+        "Andorra",
+        "Sandbox",
+        "  BANDWIDTH ANDORRA  ",
+        "Arbitration;Mediation",
+        "Mergers AND/ORAcquisitions",
+        "",
+    ],
 )
 def test_single_head_strings_pass_through_unchanged(text: str) -> None:
     assert decompose(text) == [text.strip()]
@@ -144,11 +160,29 @@ def test_the_shared_head_is_case_insensitively_detected_but_written_as_authored(
     ]
 
 
-def test_a_head_already_present_on_a_conjunct_is_not_doubled() -> None:
-    assert decompose("Proposed Findings and Proposed Conclusions")[1:] == [
-        "Proposed Findings",
-        "Proposed Conclusions",
-    ]
+@pytest.mark.parametrize(
+    ("text", "first", "second"),
+    [
+        ("Proposed Findings and Proposed Conclusions", "Proposed Findings", "Proposed Conclusions"),
+        ("Proposed Findings and pROPOSED Conclusions", "Proposed Findings", "pROPOSED Conclusions"),
+        ("Draft Orders and Draft-Order Review", "Draft Orders", "Draft-Order Review"),
+    ],
+)
+def test_a_head_already_present_on_a_conjunct_is_not_doubled(
+    text: str, first: str, second: str
+) -> None:
+    assert decompose(text) == [text, first, second]
+
+
+@pytest.mark.parametrize(
+    ("text", "first", "second"),
+    [
+        ("DrAfT Orders and Drafting Motions", "DrAfT Orders", "DrAfT Drafting Motions"),
+        ("Final Reports and Finalization Procedures", "Final Reports", "Final Finalization Procedures"),
+    ],
+)
+def test_a_shared_head_is_restored_before_a_longer_word(text: str, first: str, second: str) -> None:
+    assert decompose(text) == [text, first, second]
 
 
 def test_a_head_only_counts_when_it_leads_the_first_conjunct() -> None:
@@ -171,8 +205,29 @@ def test_every_shared_tail_noun_is_restored(tail: str) -> None:
     assert decompose(f"Alpha and Beta {tail}")[1:] == [f"Alpha {tail}", f"Beta {tail}"]
 
 
-def test_a_tail_already_present_on_a_conjunct_is_not_doubled() -> None:
-    assert decompose("Antitrust Law and Securities Law")[1:] == ["Antitrust Law", "Securities Law"]
+@pytest.mark.parametrize(
+    ("text", "first", "second"),
+    [
+        ("Antitrust Law and Securities Law", "Antitrust Law", "Securities Law"),
+        ("Antitrust lAW and Securities Law", "Antitrust lAW", "Securities Law"),
+        ("Consumer-Rights and Civil Rights", "Consumer-Rights", "Civil Rights"),
+    ],
+)
+def test_a_tail_already_present_on_a_conjunct_is_not_doubled(
+    text: str, first: str, second: str
+) -> None:
+    assert decompose(text) == [text, first, second]
+
+
+@pytest.mark.parametrize(
+    ("text", "first", "second"),
+    [
+        ("Contract and Employment ACT", "Contract ACT", "Employment ACT"),
+        ("Bylaw and Securities LaW", "Bylaw LaW", "Securities LaW"),
+    ],
+)
+def test_a_shared_tail_is_restored_after_a_longer_word(text: str, first: str, second: str) -> None:
+    assert decompose(text) == [text, first, second]
 
 
 def test_head_and_tail_are_mutually_exclusive_readings() -> None:
