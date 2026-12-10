@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from folio_resolve.annotate.feedback_store import FeedbackStore
 from folio_resolve.annotate.models import FeedbackEntry
@@ -33,6 +34,17 @@ def _entry(**kw: object) -> FeedbackEntry:
     payload: dict[str, object] = {"job_id": "j1", "annotation_id": "a1", "rating": "up"}
     payload.update(kw)
     return FeedbackEntry(**payload)  # type: ignore[arg-type]
+
+
+def _remove_before_read(path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    read_text = Path.read_text
+
+    def read_after_removal(candidate: Path, *args: str, **kwargs: str) -> str:
+        if candidate == path:
+            candidate.unlink()
+        return read_text(candidate, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_after_removal)
 
 
 # -- construction --------------------------------------------------------
@@ -101,12 +113,68 @@ def test_loading_an_unknown_id_is_none_not_an_error(tmp_path: Path) -> None:
     assert FeedbackStore(tmp_path).load("nope") is None
 
 
+def test_load_returns_none_when_the_entry_disappears(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = FeedbackStore(tmp_path)
+    store.save(_entry(id="e1"))
+    path = tmp_path / "e1.json"
+    _remove_before_read(path, monkeypatch)
+
+    assert store.load("e1") is None
+    assert not path.exists()
+
+
 def test_delete_reports_whether_anything_was_removed(tmp_path: Path) -> None:
     store = FeedbackStore(tmp_path)
     store.save(_entry(id="e1"))
     assert store.delete("e1") is True
     assert store.delete("e1") is False
     assert store.load("e1") is None
+
+
+def test_delete_returns_false_when_a_competing_delete_wins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = FeedbackStore(tmp_path)
+    competitor = FeedbackStore(tmp_path)
+    store.save(_entry(id="e1"))
+    competing_results: list[bool] = []
+    unlink = Path.unlink
+
+    def unlink_after_competing_delete(path: Path, missing_ok: bool = False) -> None:
+        if path == tmp_path / "e1.json":
+            with monkeypatch.context() as patch:
+                patch.setattr(Path, "unlink", unlink)
+                competing_results.append(competitor.delete("e1"))
+        unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", unlink_after_competing_delete)
+
+    assert store.delete("e1") is False
+    assert competing_results == [True]
+
+
+def test_malformed_json_still_raises_on_load_and_enumeration(tmp_path: Path) -> None:
+    store = FeedbackStore(tmp_path)
+    (tmp_path / "e1.json").write_text("{", encoding="utf-8")
+
+    with pytest.raises(ValidationError, match="Invalid JSON"):
+        store.load("e1")
+    with pytest.raises(ValidationError, match="Invalid JSON"):
+        store.list_all()
+
+
+def test_a_directory_at_the_record_path_still_raises_io_errors(tmp_path: Path) -> None:
+    store = FeedbackStore(tmp_path)
+    (tmp_path / "e1.json").mkdir()
+
+    with pytest.raises(IsADirectoryError):
+        store.load("e1")
+    with pytest.raises(IsADirectoryError):
+        store.list_all()
+    with pytest.raises(IsADirectoryError):
+        store.delete("e1")
 
 
 # -- id safety -----------------------------------------------------------
@@ -171,6 +239,17 @@ def test_list_all_returns_every_entry_in_a_stable_order(tmp_path: Path) -> None:
     assert [e.id for e in store.list_all()] == ["a", "b", "c"]
 
 
+def test_list_all_skips_a_disappearing_entry_and_keeps_filename_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = FeedbackStore(tmp_path)
+    for name in ("c", "a", "b"):
+        store.save(_entry(id=name))
+    _remove_before_read(tmp_path / "b.json", monkeypatch)
+
+    assert [entry.id for entry in store.list_all()] == ["a", "c"]
+
+
 def test_find_by_annotation_needs_both_keys_to_match(tmp_path: Path) -> None:
     store = FeedbackStore(tmp_path)
     store.save(_entry(id="e1", job_id="j1", annotation_id="a1"))
@@ -179,6 +258,18 @@ def test_find_by_annotation_needs_both_keys_to_match(tmp_path: Path) -> None:
     assert found is not None and found.id == "e2"
     assert store.find_by_annotation("j1", "a2") is None
     assert store.find_by_annotation("j3", "a1") is None
+
+
+def test_find_by_annotation_returns_a_surviving_match(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = FeedbackStore(tmp_path)
+    store.save(_entry(id="a-gone"))
+    survivor = _entry(id="b-kept")
+    store.save(survivor)
+    _remove_before_read(tmp_path / "a-gone.json", monkeypatch)
+
+    assert store.find_by_annotation("j1", "a1") == survivor
 
 
 # -- insights ------------------------------------------------------------
@@ -214,6 +305,22 @@ def test_insights_are_scoped_to_a_job_when_asked(tmp_path: Path) -> None:
     assert store.get_insights("j2").thumbs_down == 1
     assert store.get_insights().total_feedback == 2  # None == every job
     assert store.get_insights("j-none").total_feedback == 0
+
+
+def test_get_insights_counts_only_surviving_feedback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = FeedbackStore(tmp_path)
+    store.save(_entry(id="a-gone", rating="down", folio_iri="R-gone"))
+    survivor = _entry(id="b-kept", rating="down", folio_iri="R-kept", folio_label="Kept")
+    store.save(survivor)
+    _remove_before_read(tmp_path / "a-gone.json", monkeypatch)
+
+    summary = store.get_insights("j1")
+
+    assert (summary.total_feedback, summary.thumbs_down) == (1, 1)
+    assert summary.most_downvoted_concepts == [{"iri": "R-kept", "label": "Kept", "count": 1}]
+    assert summary.recent_feedback == [survivor]
 
 
 def test_stage_buckets_are_keyed_by_stage_with_overall_as_the_default(tmp_path: Path) -> None:
