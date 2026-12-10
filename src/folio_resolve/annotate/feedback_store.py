@@ -21,6 +21,14 @@ from .models import FeedbackEntry, InsightsSummary
 _SAFE_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 
 
+def _read_entry(path: Path) -> FeedbackEntry | None:
+    try:
+        data = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    return FeedbackEntry.model_validate_json(data)
+
+
 class FeedbackStore:
     def __init__(self, base_dir: str | Path) -> None:
         self._base = Path(base_dir)
@@ -46,29 +54,29 @@ class FeedbackStore:
                 os.unlink(tmp)
 
     def load(self, feedback_id: str) -> FeedbackEntry | None:
-        path = self._path(feedback_id)
-        if not path.exists():
-            return None
-        return FeedbackEntry.model_validate_json(path.read_text(encoding="utf-8"))
+        return _read_entry(self._path(feedback_id))
 
     def list_all(self) -> list[FeedbackEntry]:
-        """Every stored entry, in a stable (filename) order.
+        """Read entries in filename order, skipping files removed before reading.
 
         ``Path.glob`` yields directory order, which is filesystem-dependent — that made
         ``find_by_annotation`` and the ``most_common`` / ``recent_feedback`` tie-breaks in
         :meth:`get_insights` differ between machines for identical stored data.
         """
-        out: list[FeedbackEntry] = []
-        for p in sorted(self._base.glob("*.json")):
-            out.append(FeedbackEntry.model_validate_json(p.read_text(encoding="utf-8")))
-        return out
+        entries: list[FeedbackEntry] = []
+        for path in sorted(self._base.glob("*.json")):
+            entry = _read_entry(path)
+            if entry is not None:
+                entries.append(entry)
+        return entries
 
     def delete(self, feedback_id: str) -> bool:
         path = self._path(feedback_id)
-        if path.exists():
+        try:
             path.unlink()
-            return True
-        return False
+        except FileNotFoundError:
+            return False
+        return True
 
     def find_by_annotation(self, job_id: str, annotation_id: str) -> FeedbackEntry | None:
         for entry in self.list_all():
