@@ -217,7 +217,7 @@ class SyntheticCheckpointStore:
         _atomic_create(store.manifest_path, expected)
         try:
             observed = json.loads(store.manifest_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise CheckpointError("checkpoint manifest is corrupt") from exc
         if observed != expected:
             raise CheckpointError("checkpoint manifest or fingerprint does not match this run")
@@ -297,14 +297,12 @@ class SyntheticCheckpointStore:
         key = checkpoint_item_key(kind, item_id)
         path = self.items_dir / f"{key}.json"
         try:
-            serialized = path.read_text(encoding="utf-8")
+            payload = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return None
         except OSError as exc:
             raise CheckpointError(f"checkpoint item cannot be read: {key}") from exc
-        try:
-            payload = json.loads(serialized)
-        except json.JSONDecodeError as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise CheckpointError(f"checkpoint item is corrupt: {key}") from exc
         return self._validate_item(payload, expected_key=key, expected_kind=kind)
 
@@ -490,7 +488,7 @@ class AttributionCheckpointStore:
         _atomic_create(store.manifest_path, expected)
         try:
             observed = json.loads(store.manifest_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise CheckpointError("attribution checkpoint manifest is corrupt") from exc
         if observed != expected:
             raise CheckpointError("attribution checkpoint manifest or fingerprint mismatch")
@@ -510,7 +508,7 @@ class AttributionCheckpointStore:
             payload = json.loads(self.item_path(kind, item_id).read_text(encoding="utf-8"))
         except FileNotFoundError:
             return None
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise CheckpointError("attribution checkpoint item is unreadable") from exc
         return self._validate_item(
             payload, expected_key=checkpoint_item_key(kind, item_id), expected_kind=kind

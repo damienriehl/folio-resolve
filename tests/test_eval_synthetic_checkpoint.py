@@ -16,6 +16,8 @@ import pytest
 from folio_eval.answer_rule import AnswerRuleConfig
 from folio_eval.synthesize import CorpusManifest, LoadedCorpus, SyntheticItem
 from folio_eval.synthetic_checkpoint import (
+    AttributionCheckpointStore,
+    AttributionTrace,
     CheckpointError,
     CheckpointFingerprint,
     SyntheticCheckpointStore,
@@ -686,6 +688,78 @@ def test_truncated_checkpoint_fails_closed(tmp_path: Path) -> None:
 
     with pytest.raises(CheckpointError, match="corrupt"):
         score_corpus_checkpointed(corpus, _ontology(), config, store=store, finalize_only=True)
+
+
+def _create_checkpoint_store(
+    root: Path, *, attribution: bool
+) -> SyntheticCheckpointStore | AttributionCheckpointStore:
+    fingerprint = _fingerprint(AnswerRuleConfig())
+    if attribution:
+        return AttributionCheckpointStore.create(
+            root, fingerprint=fingerprint, shard_count=1, expected_item_count=1
+        )
+    return SyntheticCheckpointStore.create(
+        root, fingerprint=fingerprint, shard_count=1, expected_item_count=1, retained_limit=1
+    )
+
+
+@pytest.mark.parametrize(
+    ("attribution", "message"),
+    [
+        (False, "checkpoint manifest is corrupt"),
+        (True, "attribution checkpoint manifest is corrupt"),
+    ],
+    ids=["scoring", "attribution"],
+)
+def test_invalid_utf8_checkpoint_manifest(tmp_path: Path, attribution: bool, message: str) -> None:
+    store = _create_checkpoint_store(tmp_path, attribution=attribution)
+    store.manifest_path.write_bytes(b"\xff")
+
+    with pytest.raises(CheckpointError, match=f"^{message}$") as error:
+        _create_checkpoint_store(tmp_path, attribution=attribution)
+    assert isinstance(error.value.__cause__, UnicodeDecodeError)
+
+
+@pytest.mark.parametrize(
+    ("attribution", "message"),
+    [
+        (False, "checkpoint item is corrupt:"),
+        (True, "attribution checkpoint item is unreadable"),
+    ],
+    ids=["scoring", "attribution"],
+)
+def test_invalid_utf8_checkpoint_item(tmp_path: Path, attribution: bool, message: str) -> None:
+    store = _create_checkpoint_store(tmp_path, attribution=attribution)
+    assert store.maybe_load_item("scoreable", "item") is None
+
+    candidates = [MatchCandidate(iri="R-proof", label="Burden of Proof", score=100.0)]
+    counters = dict.fromkeys(SUPPRESSION_CATEGORIES, 0)
+    if isinstance(store, AttributionCheckpointStore):
+        written = store.write_item(
+            "scoreable",
+            "item",
+            candidates=candidates,
+            raw_candidate_count=1,
+            suppression_counters=counters,
+            traces=[AttributionTrace("R-proof", "survived", "", 100.0, 100.0)],
+        )
+    else:
+        written = store.write_item(
+            "scoreable",
+            "item",
+            candidates=candidates,
+            raw_candidate_count=1,
+            suppression_counters=counters,
+        )
+        message += f" {checkpoint_item_key('scoreable', 'item')}"
+
+    reopened = _create_checkpoint_store(tmp_path, attribution=attribution)
+    assert reopened.load_item("scoreable", "item") == written
+    reopened.item_path("scoreable", "item").write_bytes(b"\xff")
+
+    with pytest.raises(CheckpointError, match=f"^{message}$") as error:
+        reopened.maybe_load_item("scoreable", "item")
+    assert isinstance(error.value.__cause__, UnicodeDecodeError)
 
 
 def test_progress_is_ephemeral_and_reports_only_new_items(tmp_path: Path) -> None:
