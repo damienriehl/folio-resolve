@@ -165,6 +165,37 @@ def test_the_saved_file_is_versioned_readable_json(tmp_path: Path) -> None:
     ]
 
 
+def test_failed_publication_preserves_the_previous_blocklist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    blocklist = AliasBlocklist(
+        [BlockedAlias("Action", "R-auction"), BlockedAlias("charge", "R-encumbrance", "criminal")]
+    )
+    path = tmp_path / "bl.json"
+    blocklist.save(path)
+    previous_bytes = path.read_bytes()
+    blocklist.block("Action", "R-new-veto")
+
+    def fail_replace(source: Path, destination: Path) -> None:
+        assert destination == path
+        assert source != path
+        assert source.parent == path.parent
+        assert AliasBlocklist.load(source).entries() == blocklist.entries()
+        raise OSError("publication failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("os.replace", fail_replace)
+        with pytest.raises(OSError, match="publication failed"):
+            blocklist.save(path)
+
+    assert path.read_bytes() == previous_bytes
+    saved = AliasBlocklist.load(path)
+    assert saved.is_blocked("Action", "R-auction")
+    assert saved.is_blocked("charge", "R-encumbrance", domains=["criminal"])
+    assert not saved.is_blocked("Action", "R-new-veto")
+    assert list(tmp_path.iterdir()) == [path]
+
+
 def test_load_tolerates_a_file_with_no_entries(tmp_path: Path) -> None:
     path = tmp_path / "bl.json"
     path.write_text(json.dumps({"version": 1}), encoding="utf-8")
