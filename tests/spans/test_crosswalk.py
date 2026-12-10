@@ -63,6 +63,58 @@ def test_required_column_named_and_extra_column_ignored(tmp_path):
             assert len(load_crosswalk(path).for_subject(BREACH)) == 2
 
 
+@pytest.mark.parametrize("column", ["subject_id", "subject_label"])
+def test_duplicate_named_column_reports_table_header_line(tmp_path, column):
+    lines = FIXTURE.read_text().splitlines()
+    header_index = next(i for i, line in enumerate(lines) if line.startswith("subject_id\t"))
+    lines[header_index] += f"\t{column}"
+    for i in range(header_index + 1, len(lines)):
+        lines[i] += "\tduplicate"
+    path = tmp_path / "duplicate-column.tsv"
+    path.write_text("\n".join(lines) + "\n")
+
+    with pytest.raises(
+        ValueError, match=rf"SSSOM row {header_index + 1}: duplicate column '{column}'"
+    ):
+        load_crosswalk(path)
+
+
+def test_short_row_reports_missing_required_cell(tmp_path):
+    lines = FIXTURE.read_text().splitlines()
+    row_index = next(i for i, line in enumerate(lines) if line.startswith("FOLIO:"))
+    lines[row_index] = "\t".join(lines[row_index].split("\t")[:2])
+    path = tmp_path / "short-row.tsv"
+    path.write_text("\n".join(lines) + "\n")
+
+    with pytest.raises(
+        ValueError, match=rf"SSSOM row {row_index + 1}: missing required cell 'predicate_id'"
+    ):
+        load_crosswalk(path)
+
+
+@pytest.mark.parametrize("value", ["", "  ", None], ids=["empty", "whitespace", "all-empty"])
+def test_blank_required_cell_reports_physical_line(tmp_path, value):
+    lines = FIXTURE.read_text().splitlines()
+    lines.insert(-1, "")
+    header = next(line.split("\t") for line in lines if line.startswith("subject_id\t"))
+    cells = lines[-1].split("\t")
+    if value is None:
+        column = "subject_id"
+        cells = [""] * len(header)
+    else:
+        column = "mapping_justification"
+        cells[header.index(column)] = value
+        cells[header.index("predicate_id")] = "skos:prefLabel"
+    lines[-1] = "\t".join(cells)
+    path = tmp_path / "empty-cell.tsv"
+    path.write_text("\n".join(lines) + "\n")
+
+    with pytest.raises(
+        ValueError, match=rf"SSSOM row {len(lines)}: empty required cell '{column}'"
+    ):
+        load_crosswalk(path)
+
+
 def test_non_mapping_predicate_names_row_number(tmp_path):
     contents = FIXTURE.read_text().replace("skos:broadMatch", "skos:prefLabel")
     path = tmp_path / "invalid.tsv"

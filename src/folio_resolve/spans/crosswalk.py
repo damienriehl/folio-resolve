@@ -89,12 +89,18 @@ def load_crosswalk(path: str | Path) -> Crosswalk:
                 in_curies = key == "curie_map"
                 if not in_curies:
                     metadata[key] = _scalar(value)
-        elif line.strip():
+        elif line.strip() or (table and "\t" in line):
             table.append(line)
             line_numbers.append(line_number)
     reader = csv.DictReader(table, delimiter="\t", quoting=csv.QUOTE_NONE)
+    fieldnames = reader.fieldnames or []
+    seen_columns: set[str] = set()
+    for column in fieldnames:
+        if column and column in seen_columns:
+            raise ValueError(f"SSSOM row {line_numbers[0]}: duplicate column {column!r}")
+        seen_columns.add(column)
     for column in _REQUIRED:
-        if column not in (reader.fieldnames or ()):
+        if column not in seen_columns:
             raise ValueError(f"Missing required SSSOM column: {column}")
     for key in ("mapping_set_id", "mapping_set_version"):
         if not metadata.get(key):
@@ -106,6 +112,12 @@ def load_crosswalk(path: str | Path) -> Crosswalk:
     mapping_iris = {curies.get("skos", "") + name for name in _MAPPING_PROPERTIES}
     for number, row in enumerate(reader, 1):
         line_number = line_numbers[number]
+        for column in _REQUIRED:
+            cell = row[column]
+            if cell is None:
+                raise ValueError(f"SSSOM row {line_number}: missing required cell {column!r}")
+            if not cell.strip():
+                raise ValueError(f"SSSOM row {line_number}: empty required cell {column!r}")
         predicate = _expand(row["predicate_id"], curies)
         if predicate not in mapping_iris:
             raise ValueError(f"SSSOM row {line_number}: not a SKOS mapping property: {predicate}")
