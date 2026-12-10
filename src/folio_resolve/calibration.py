@@ -14,6 +14,8 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from itertools import groupby
+from operator import itemgetter
 
 _VERDICT_TARGET = {"correct": 1.0, "weak": 0.5, "wrong": 0.0}
 
@@ -29,17 +31,20 @@ class CalibrationSample:
 
 
 def _isotonic_fit(points: Sequence[tuple[float, float]]) -> list[tuple[float, float]]:
-    """Pool-adjacent-violators: returns monotone-nondecreasing ``(x, y)`` step points."""
-    # points sorted by x; pools carry (sum_y, count, x_right)
-    pools: list[list[float]] = []  # [sum_y, count, x]
-    for x, y in points:
-        pools.append([y, 1.0, x])
+    """Return monotone ``(x, y)`` step points from observations sorted by score."""
+    pools: list[list[float]] = []  # [sum_y, count, x_right]
+    for score, tied_points in groupby(points, key=itemgetter(0)):
+        total = 0.0
+        count = 0
+        for _, target in tied_points:
+            total += target
+            count += 1
+        pools.append([total, count, score])
         while len(pools) >= 2 and pools[-2][0] / pools[-2][1] > pools[-1][0] / pools[-1][1]:
             sy, c, xr = pools.pop()
             pools[-1][0] += sy
             pools[-1][1] += c
             pools[-1][2] = xr
-        # sy/c and xr referenced only inside loop; keep ruff happy
     return [(x, sy / c) for sy, c, x in pools]
 
 
