@@ -131,14 +131,36 @@ def test_quoted_header_scalars_and_prefixes(tmp_path):
     assert load_crosswalk(path).for_subject(BREACH)[0].mapping_set_version == "0.1.0"
 
 
-def test_confidence_column_is_optional(tmp_path):
+@pytest.mark.parametrize("omission", ["column", "trailing-cell"])
+def test_confidence_can_be_omitted(tmp_path, omission):
     lines = []
     for line in FIXTURE.read_text().splitlines():
         if not line.startswith("#"):
             cells = line.split("\t")
-            cells.pop(7)
+            if omission == "column":
+                cells.pop(7)
+            else:
+                cells = cells[: 8 if cells[0] == "subject_id" else 7]
             line = "\t".join(cells)
         lines.append(line)
     path = tmp_path / "no-confidence.tsv"
     path.write_text("\n".join(lines))
     assert all(link.confidence is None for link in load_crosswalk(path).for_subject(BREACH))
+
+
+@pytest.mark.parametrize(("value", "expected"), [("", None), ("1", 1.0), ("1e-300", 1e-300)])
+def test_blank_and_valid_boundary_confidence(tmp_path, value, expected):
+    path = tmp_path / "confidence.tsv"
+    path.write_text(FIXTURE.read_text().replace("\t0.95\t", f"\t{value}\t"))
+    assert load_crosswalk(path).for_subject(BREACH)[1].confidence == expected
+
+
+@pytest.mark.parametrize("value", ["NaN", "inf", "-inf", "0", "-0.1", "1.01", "not-a-number"])
+def test_invalid_confidence_names_physical_line(tmp_path, value):
+    lines = FIXTURE.read_text().splitlines()
+    lines.insert(-1, "")
+    lines[-1] = lines[-1].replace("\t0.95\t", f"\t{value}\t")
+    path = tmp_path / "invalid-confidence.tsv"
+    path.write_text("\n".join(lines) + "\n")
+    with pytest.raises(ValueError, match=rf"SSSOM row {len(lines)}: confidence\b"):
+        load_crosswalk(path)

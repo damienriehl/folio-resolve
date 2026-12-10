@@ -113,12 +113,23 @@ def load_crosswalk(path: str | Path) -> Crosswalk:
         obj = _expand(row["object_id"], curies)
         if not obj.startswith(curies["OGS"]):
             raise ValueError(f"SSSOM row {line_number}: object_id is outside the OGS namespace")
-        confidence = row.get("confidence", "")
+        confidence = None
+        if confidence_text := row.get("confidence"):
+            try:
+                confidence = float(confidence_text)
+            except ValueError as exc:
+                raise ValueError(
+                    f"SSSOM row {line_number}: confidence is not a number: {confidence_text!r}"
+                ) from exc
+            if not 0 < confidence <= 1:
+                raise ValueError(
+                    f"SSSOM row {line_number}: confidence must be in (0, 1]: {confidence_text!r}"
+                )
         link = MappingLink(
             subject_id=subject,
             predicate_id=predicate,
             object_id=obj[len(curies["OGS"]) :],
-            confidence=float(confidence) if confidence else None,
+            confidence=confidence,
             mapping_justification=_expand(row["mapping_justification"], curies),
             mapping_set_id=metadata["mapping_set_id"],
             mapping_set_version=metadata["mapping_set_version"],
