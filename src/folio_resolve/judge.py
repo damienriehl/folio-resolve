@@ -15,6 +15,7 @@ ships the prompt builders and the deterministic verdict enforcement, both fully 
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass
 from typing import Protocol
@@ -157,14 +158,13 @@ def strip_markdown_fences(text: str) -> str:
 def parse_judge_json(raw: str, ranked_by_iri: dict[str, float]) -> list[JudgedCandidate]:
     """Parse + enforce judge output; drop hallucinated IRIs, clamp scores per verdict.
 
-    Defensive against everything a model actually emits: markdown fences, a non-list ``judged``
-    value, non-dict rows, unknown IRIs, non-numeric or out-of-range ``adjusted_score``. Scores
-    are clamped to 0-100 *before* :func:`enforce_verdict` applies the verdict rules, so a
-    ``"penalized"`` verdict carrying ``-20`` or ``150`` cannot escape the scale. Never raises —
-    an unparseable response returns ``[]`` so callers can fall through to their own fallback.
+    Skip rows with an invalid identifier, non-string verdict, or non-finite or non-numeric
+    score. Clamp finite scores to 0-100 before :func:`enforce_verdict` applies the verdict
+    rules. An unparseable response returns ``[]`` so callers can use their fallback.
     """
     try:
-        payload = json.loads(strip_markdown_fences(raw))
+        # Oversized JSON integers become non-finite scores without aborting the whole response.
+        payload = json.loads(strip_markdown_fences(raw), parse_int=float)
     except (json.JSONDecodeError, TypeError, AttributeError):
         return []
     if not isinstance(payload, dict):
@@ -177,17 +177,25 @@ def parse_judge_json(raw: str, ranked_by_iri: dict[str, float]) -> list[JudgedCa
     for row in rows:
         if not isinstance(row, dict):
             continue
-        iri = row.get("iri_hash") or row.get("iri") or ""
-        if iri not in ranked_by_iri:
-            continue  # hallucinated / unknown candidate
+        iri = row.get("iri_hash") or row.get("iri")
+        if not isinstance(iri, str) or not iri or iri not in ranked_by_iri:
+            continue
         verdict = row.get("verdict", "confirmed")
+        if not isinstance(verdict, str):
+            continue
         if verdict not in VALID_VERDICTS:
             verdict = "confirmed"
         original = ranked_by_iri[iri]
         raw_score = row.get("adjusted_score", original)
         if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
-            continue  # a model that answered "high" instead of 85 gets dropped, not raised
-        adjusted = enforce_verdict(original, max(0.0, min(100.0, float(raw_score))), verdict)
+            continue
+        try:
+            score = float(raw_score)
+        except OverflowError:
+            continue
+        if not math.isfinite(score):
+            continue
+        adjusted = enforce_verdict(original, max(0.0, min(100.0, score)), verdict)
         reasoning = row.get("reasoning", "")
         out.append(
             JudgedCandidate(

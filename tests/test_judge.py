@@ -7,6 +7,7 @@ import json
 from folio_resolve import build_judge_prompt, enforce_verdict, parse_judge_json
 from folio_resolve.judge import (
     SCORE_CALIBRATION,
+    JudgedCandidate,
     build_contextual_rerank_prompt,
     strip_markdown_fences,
 )
@@ -98,6 +99,37 @@ def test_parse_drops_non_numeric_score_instead_of_raising() -> None:
 
 def test_parse_drops_boolean_score() -> None:
     raw = json.dumps({"judged": [{"iri_hash": "R1", "adjusted_score": True, "verdict": "confirmed"}]})
+    assert parse_judge_json(raw, {"R1": 80.0}) == []
+
+
+def test_parse_keeps_the_usable_candidate_in_a_mixed_response() -> None:
+    raw = """
+    {"judged": [
+        {"iri_hash": {"id": "R1"}, "adjusted_score": 85},
+        {"iri": ["R1"], "adjusted_score": 85},
+        {"iri_hash": 1, "adjusted_score": 85},
+        {"iri_hash": "R1", "verdict": ["confirmed"], "adjusted_score": 85},
+        {"iri_hash": "R1", "verdict": null, "adjusted_score": 85},
+        {"iri_hash": "R1", "adjusted_score": NaN},
+        {"iri_hash": "R1", "adjusted_score": OVERSIZED_INTEGER},
+        {"iri_hash": "R1", "verdict": "confirmed", "adjusted_score": 90, "reasoning": "usable"}
+    ]}
+    """.replace("OVERSIZED_INTEGER", "1" + "0" * 4_400)
+
+    assert parse_judge_json(raw, {"R1": 80.0}) == [
+        JudgedCandidate("R1", 85.0, "confirmed", "usable"),
+    ]
+
+
+def test_parse_returns_empty_when_every_score_is_nonfinite() -> None:
+    raw = """
+    {"judged": [
+        {"iri_hash": "R1", "adjusted_score": NaN},
+        {"iri_hash": "R1", "adjusted_score": Infinity},
+        {"iri_hash": "R1", "adjusted_score": -1e309}
+    ]}
+    """
+
     assert parse_judge_json(raw, {"R1": 80.0}) == []
 
 
