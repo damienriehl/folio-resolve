@@ -12,12 +12,13 @@ import shlex
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from textwrap import shorten
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import Field, ValidationError
 
@@ -33,13 +34,83 @@ from .span_schema import (
 from .synthetic_checkpoint import _atomic_write
 from .verifier_collect import Runner, RunnerReply
 
+if TYPE_CHECKING:
+    from .concept_card import ConceptCard
+    from .lookup_labels import ExactLabelLookup
+
 LOGGER = logging.getLogger(__name__)
 CHECKPOINT_VERSION = 2
 ENV = "/usr/bin/env"
 ConceptExists = Callable[[str, Layer], bool]
 NarrativeSources = Mapping[str, Sequence[tuple[int, int]]]
+LookupMode = Literal["mcp", "inline"]
 _LocationFailure = Literal["unlocatable", "ambiguous"]
 _WHITESPACE = re.compile(r"\s+")
+_WORD = re.compile(r"\w+(?:[\u2019'-]\w+)*")
+INLINE_CANDIDATE_LIMIT = 128
+_MCP_GUIDANCE = (
+    "Use the FOLIO lookup tool with an operation (search, card, parents, or children), "
+    "a query, and an optional result limit. Search with a label phrase, then use card, "
+    "parents, or children with a returned IRI to verify important choices. "
+    "Report only IRIs verified in the supplied snapshot."
+)
+_INLINE_GUIDANCE = (
+    "Use only concepts from the table below for tags and rejected candidates. This table is "
+    "the supplied FOLIO snapshot evidence and takes precedence over any directions to use "
+    "lookup tools. No lookup tools are available. Use a class row for an individual tag "
+    "and a property row for a property tag. Return the same tags and rejected_candidates "
+    "JSON format. Return an empty tags array if no candidate applies."
+)
+
+
+@dataclass(frozen=True)
+class InlineCandidate:
+    card: ConceptCard
+    layer: Literal["class", "property"]
+
+
+def inline_candidates(
+    labels: ExactLabelLookup, text: str, *, limit: int = INLINE_CANDIDATE_LIMIT
+) -> tuple[InlineCandidate, ...]:
+    """Rank by matched phrase length, matching case, first occurrence, and IRI."""
+    from .concept_card import concept_card
+
+    words = list(_WORD.finditer(text))
+    best: dict[str, tuple[int, bool, int]] = {}
+    for i, first in enumerate(words):
+        for length, last in enumerate(words[i : i + 6], 1):
+            for iri, case_matches in labels.matches(text[first.start() : last.end()]):
+                rank = (-length, not case_matches, first.start())
+                if iri not in best or rank < best[iri]:
+                    best[iri] = rank
+    graph = labels.graph
+    return tuple(
+        InlineCandidate(
+            concept_card(graph, iri, include_property_path=True),
+            "class" if graph[iri] else "property",
+        )
+        for iri in sorted(best, key=lambda iri: (best[iri], iri))[:limit]
+    )
+
+
+def _candidate_table(candidates: Sequence[InlineCandidate]) -> str:
+    rows = [
+        "| IRI | Label | Layer | Definition | Parent path |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for row in candidates:
+        card = row.card
+        values = (
+            card.iri,
+            card.preferred_label,
+            row.layer,
+            shorten(card.definition, width=200, placeholder="…") if card.definition else "",
+            " > ".join(card.parent_path),
+        )
+        rows.append(
+            "| " + " | ".join(" ".join(value.split()).replace("|", r"\|") for value in values) + " |"
+        )
+    return "\n".join(rows)
 
 
 class _Rejected(SpanRecord):
@@ -60,6 +131,7 @@ class _ProposedTag(SpanRecord):
 
 class _Proposal(SpanRecord):
     tags: tuple[_ProposedTag, ...]
+    error: object = None
 
 
 def _unique_match(text: str, phrase: str) -> int | _LocationFailure:
@@ -129,6 +201,8 @@ class PanelReply(SpanRecord):
     dropped_ambiguous: int = 0
     dropped_unknown_concept: int = 0
     dropped_outside_narrative: int = 0
+    dropped_outside_candidates: int = 0
+    dropped_outside_rejected_candidates: int = 0
 
     @property
     def succeeded(self) -> bool:
@@ -142,6 +216,8 @@ class PanelReply(SpanRecord):
             "dropped_ambiguous": self.dropped_ambiguous,
             "dropped_unknown_concept": self.dropped_unknown_concept,
             "dropped_outside_narrative": self.dropped_outside_narrative,
+            "dropped_outside_candidates": self.dropped_outside_candidates,
+            "dropped_outside_rejected_candidates": self.dropped_outside_rejected_candidates,
         }
 
 
@@ -158,14 +234,18 @@ def parse_panel_reply(
     concept_exists: ConceptExists,
     *,
     narrative: Sequence[tuple[int, int]] | None = None,
+    candidate_iris: Set[str] | None = None,
 ) -> PanelReply:
     try:
         parsed = _Proposal.model_validate_json(reply.events)
     except ValidationError:
         return PanelReply(error="invalid_response", raw_reply=reply.events)
+    if not parsed.tags and "error" in parsed.model_fields_set:
+        return PanelReply(error="reported_error", raw_reply=reply.events)
     locator = _SpanLocator(document.text)
     tags: list[SpanAnnotation] = []
     unlocatable = ambiguous = outside_narrative = unknown = unknown_candidates = 0
+    outside_candidates = outside_rejected = 0
     for proposed in parsed.tags:
         location = locator.locate(proposed)
         if location == "unlocatable":
@@ -185,9 +265,16 @@ def parse_panel_reply(
         if not concept_exists(proposed.concept, proposed.layer):
             unknown += 1
             continue
+        if candidate_iris is not None and proposed.concept not in candidate_iris:
+            outside_candidates += 1
+            continue
         rejected = []
         for candidate in proposed.rejected_candidates:
-            if concept_exists(candidate.concept, proposed.layer):
+            if not concept_exists(candidate.concept, proposed.layer):
+                unknown_candidates += 1
+            elif candidate_iris is not None and candidate.concept not in candidate_iris:
+                outside_rejected += 1
+            else:
                 rejected.append(
                     RejectedCandidate(
                         concept=candidate.concept,
@@ -195,8 +282,6 @@ def parse_panel_reply(
                         sources=(source,),
                     )
                 )
-            else:
-                unknown_candidates += 1
         tags.append(
             SpanAnnotation(
                 document_id=document.document_id,
@@ -220,6 +305,8 @@ def parse_panel_reply(
         dropped_ambiguous=ambiguous,
         dropped_unknown_concept=unknown,
         dropped_outside_narrative=outside_narrative,
+        dropped_outside_candidates=outside_candidates,
+        dropped_outside_rejected_candidates=outside_rejected,
     )
 
 
@@ -247,6 +334,8 @@ def collect_panel(
     concept_exists: ConceptExists,
     model_identities: Mapping[str, str] | None = None,
     narrative_sources: NarrativeSources | None = None,
+    inline_sources: Set[str] = frozenset(),
+    candidate_lookup: Callable[[str], Sequence[InlineCandidate]] | None = None,
     relocate: bool = False,
 ) -> Iterator[PanelDocument]:
     if len(runners) != 2 or template.count("{document_json}") != 1:
@@ -256,28 +345,52 @@ def collect_panel(
     )
     if identities.keys() != runners.keys():
         raise ValueError("runner identities must match runner names")
+    if inline_sources - runners.keys() or (inline_sources and candidate_lookup is None):
+        raise ValueError("inline lookup needs a candidate source and matching runner names")
     seen: set[str] = set()
     for document in documents:
         if document.document_id in seen:
             raise ValueError(f"duplicate document: {document.document_id}")
         seen.add(document.document_id)
         narrative = (narrative_sources or {}).get(document.document_id)
-        prompt = template.replace("{document_json}", document.model_dump_json())
+        document_json = document.model_dump_json()
+        prompt = template.replace("{lookup_instructions}", _MCP_GUIDANCE).replace(
+            "{document_json}", document_json
+        )
+        narrative_instructions = ""
         if narrative is not None:
             narrative = sorted(narrative)
             if any(not 0 <= start < end <= len(document.text) for start, end in narrative):
                 raise ValueError(f"invalid narrative source offsets for {document.document_id}")
-            prompt += (
+            narrative_instructions = (
                 "\n\nFor class and property tags, the narrative scope overrides the full-text "
                 "directions above. Each class or property span must be wholly inside one of these "
                 f"half-open code-point ranges: {json.dumps(narrative)}. "
                 "Tag individuals across the full text. Copy quotes and context from the full text."
             )
+            prompt += narrative_instructions
+        inline_prompt = ""
+        candidate_iris = None
+        # Preserve existing MCP checkpoint fingerprints. Bind inline checkpoints to the
+        # sources that used the table and the exact prompt they received.
+        fingerprint_parts: list[object] = [CHECKPOINT_VERSION, prompt, ontology_sha256, identities]
+        if inline_sources and candidate_lookup is not None:
+            candidates = candidate_lookup(document.text)
+            candidate_iris = frozenset(row.card.iri for row in candidates)
+            inline_template = (
+                template.replace("{lookup_instructions}", _INLINE_GUIDANCE)
+                if "{lookup_instructions}" in template
+                else _INLINE_GUIDANCE + "\n\n" + template
+            )
+            inline_prompt = (
+                inline_template.replace("{document_json}", document_json)
+                + narrative_instructions
+                + "\n\n"
+                + _candidate_table(candidates)
+            )
+            fingerprint_parts.extend([sorted(inline_sources), inline_prompt])
         fingerprint = hashlib.sha256(
-            json.dumps(
-                [CHECKPOINT_VERSION, prompt, ontology_sha256, identities],
-                sort_keys=True,
-            ).encode()
+            json.dumps(fingerprint_parts, sort_keys=True).encode()
         ).hexdigest()
         file_key = hashlib.sha256(document.document_id.encode()).hexdigest()
         path = checkpoint_dir / f"{file_key}.json"
@@ -309,14 +422,19 @@ def collect_panel(
                     if previous is not None and previous.succeeded:
                         continue
                     try:
-                        reply = run(prompt, cwd)
+                        reply = run(inline_prompt if source in inline_sources else prompt, cwd)
                     except (ValueError, subprocess.SubprocessError, FileNotFoundError):
                         reply = None
                 if reply is None:
                     result = PanelReply(error="missing_reply" if relocate else "runner_failed")
                 else:
                     result = parse_panel_reply(
-                        reply, document, source, concept_exists, narrative=narrative
+                        reply,
+                        document,
+                        source,
+                        concept_exists,
+                        narrative=narrative,
+                        candidate_iris=candidate_iris if source in inline_sources else None,
                     )
                 if result.error:
                     LOGGER.warning(
@@ -388,6 +506,7 @@ def _lookup_args(cwd: Path) -> list[str]:
 class LookupCodexRunner:
     model: str
     timeout: float = 900
+    lookup_mode: LookupMode = "mcp"
 
     def __call__(self, prompt: str, cwd: Path) -> RunnerReply:
         argv = [
@@ -421,18 +540,25 @@ class LookupCodexRunner:
             'web_search="disabled"',
             "-c",
             'shell_environment_policy.inherit="none"',
-            "-c",
-            f"mcp_servers.folio.command={json.dumps(ENV)}",
-            "-c",
-            f"mcp_servers.folio.args={json.dumps(_lookup_args(cwd), ensure_ascii=False)}",
-            "-c",
-            'mcp_servers.folio.enabled_tools=["lookup"]',
-            "-c",
-            "mcp_servers.folio.required=true",
-            "--model",
-            self.model,
-            "-",
         ]
+        if self.lookup_mode == "mcp":
+            argv.extend(
+                [
+                    "-c",
+                    f"mcp_servers.folio.command={json.dumps(ENV)}",
+                    "-c",
+                    f"mcp_servers.folio.args={json.dumps(_lookup_args(cwd), ensure_ascii=False)}",
+                    "-c",
+                    'mcp_servers.folio.enabled_tools=["lookup"]',
+                    "-c",
+                    'mcp_servers.folio.tools.lookup.approval_mode="approve"',
+                    "-c",
+                    'mcp_servers.folio.default_tools_approval_mode="approve"',
+                    "-c",
+                    "mcp_servers.folio.required=true",
+                ]
+            )
+        argv.extend(["--model", self.model, "-"])
         events: list[dict[str, Any]] = [
             json.loads(line)
             for line in _run_cli(
@@ -460,9 +586,11 @@ class LookupCodexRunner:
 class LookupClaudeRunner:
     model: str
     timeout: float = 900
+    lookup_mode: LookupMode = "mcp"
 
     def __call__(self, prompt: str, cwd: Path) -> RunnerReply:
-        mcp = {"mcpServers": {"folio": {"command": ENV, "args": _lookup_args(cwd)}}}
+        use_mcp = self.lookup_mode == "mcp"
+        servers = {"folio": {"command": ENV, "args": _lookup_args(cwd)}} if use_mcp else {}
         argv = [
             "claude",
             "-p",
@@ -478,14 +606,13 @@ class LookupClaudeRunner:
             "--restricted",
             "--strict-mcp-config",
             "--mcp-config",
-            json.dumps(mcp),
+            json.dumps({"mcpServers": servers}),
             "--tools",
             "",
-            "--allowedTools",
-            "mcp__folio__lookup",
-            "--permission-mode",
-            "dontAsk",
         ]
+        if use_mcp:
+            argv.extend(["--allowedTools", "mcp__folio__lookup"])
+        argv.extend(["--permission-mode", "dontAsk"])
         result = json.loads(_run_cli(argv, prompt, cwd, self.timeout))
         if result.get("is_error") or not isinstance(result.get("result"), str):
             raise ValueError("Claude panel turn did not complete")

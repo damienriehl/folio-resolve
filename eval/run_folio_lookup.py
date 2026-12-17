@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal
 
 from folio_eval.concept_card import concept_card
+from folio_eval.lookup_labels import ExactLabelLookup
 from folio_eval.span_ontology import load_snapshot, ontology_entry
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -32,29 +33,30 @@ class LookupRequest(BaseModel):
 _MCP_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
 
 
-def lookup(graph: FOLIO, operation: Operation, value: str, limit: int = 10) -> list[dict[str, str]]:
+def lookup(
+    graph: FOLIO,
+    operation: Operation,
+    value: str,
+    limit: int = 10,
+    *,
+    exact_labels: ExactLabelLookup | None = None,
+) -> list[dict[str, str]]:
     if operation == "search":
-        folded = value.casefold()
-        properties = sorted(
-            (
-                p
+        exact = exact_labels if exact_labels is not None else ExactLabelLookup(graph)
+        iris = [iri for iri, _ in exact.matches(value)]
+        if len(iris) < limit:
+            folded = value.casefold()
+            properties = sorted(
+                p.iri
                 for p in graph.get_all_properties()
                 if any(
-                    folded in text.casefold()
-                    for text in (
-                        p.label or "",
-                        p.preferred_label or "",
-                        *p.alternative_labels,
-                    )
-                    if text
+                    text and folded in text.casefold()
+                    for text in (p.label, p.preferred_label, *p.alternative_labels)
                 )
-            ),
-            key=lambda p: (folded != (p.preferred_label or p.label or "").casefold(), p.iri),
-        )
-        classes = graph.search_by_label(value, limit=limit)
-        iris = [p.iri for p in properties[:limit]] + [
-            cls.iri for cls, score in classes if score > 0
-        ]
+            )
+            classes = graph.search_by_label(value, limit=limit)
+            class_iris = [cls.iri for cls, score in classes if score > 0]
+            iris = list(dict.fromkeys([*iris, *properties, *class_iris]))
     else:
         entry = ontology_entry(graph, value)
         if entry is None:
@@ -85,7 +87,10 @@ def lookup(graph: FOLIO, operation: Operation, value: str, limit: int = 10) -> l
 
 
 def _tool_result(
-    name: object, arguments: object, snapshot: Callable[[], tuple[FOLIO, str]]
+    name: object,
+    arguments: object,
+    snapshot: Callable[[], tuple[FOLIO, str]],
+    exact_labels: Callable[[], ExactLabelLookup],
 ) -> dict[str, object]:
     try:
         if name != "lookup":
@@ -95,7 +100,13 @@ def _tool_result(
         return _tool_error("Invalid FOLIO lookup request.")
     graph, digest = snapshot()
     try:
-        rows = lookup(graph, query.operation, query.query, query.limit)
+        rows = lookup(
+            graph,
+            query.operation,
+            query.query,
+            query.limit,
+            exact_labels=exact_labels() if query.operation == "search" else None,
+        )
     except KeyError:
         return _tool_error("Concept is absent from this snapshot.")
     payload = json.dumps({"ontology_sha256": digest, "concepts": rows}, ensure_ascii=False)
@@ -109,6 +120,7 @@ def _tool_error(message: str) -> dict[str, object]:
 def _serve_mcp(snapshot_path: Path) -> None:
     """Serve the one lookup tool over newline-delimited MCP stdio."""
     snapshot = cache(lambda: load_snapshot(snapshot_path))
+    exact_labels = cache(lambda: ExactLabelLookup(snapshot()[0]))
     for line in sys.stdin:
         try:
             request = json.loads(line)
@@ -141,7 +153,9 @@ def _serve_mcp(snapshot_path: Path) -> None:
                 ]
             }
         elif method == "tools/call":
-            response["result"] = _tool_result(params.get("name"), params.get("arguments"), snapshot)
+            response["result"] = _tool_result(
+                params.get("name"), params.get("arguments"), snapshot, exact_labels
+            )
         else:
             response["error"] = {"code": -32601, "message": "Method not found"}
         print(json.dumps(response, ensure_ascii=False), flush=True)

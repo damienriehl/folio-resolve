@@ -4,19 +4,23 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from functools import partial
 from pathlib import Path
 
 from folio_eval.concept_card import concept_card
 from folio_eval.enrich_job_export import enrich_job
+from folio_eval.lookup_labels import ExactLabelLookup
 from folio_eval.panel_merge import merge_panel
 from folio_eval.panel_tag import (
+    INLINE_CANDIDATE_LIMIT,
     LookupClaudeRunner,
     LookupCodexRunner,
+    LookupMode,
     NarrativeSources,
     PanelReply,
     collect_panel,
+    inline_candidates,
     lookup_workspace,
 )
 from folio_eval.resolve_labels import folio_cache_file
@@ -40,6 +44,7 @@ def run_panel(
     model_identities: dict[str, str],
     passage_gold: dict[str, set[str]],
     narrative_sources: NarrativeSources | None = None,
+    lookup_modes: Mapping[str, LookupMode] | None = None,
     relocate: bool = False,
 ) -> None:
     by_id = {doc.document_id: doc for doc in documents}
@@ -49,6 +54,19 @@ def run_panel(
         raise ValueError("unknown document IDs in passage gold")
     if narrative_sources is not None and narrative_sources.keys() - by_id.keys():
         raise ValueError("unknown document IDs in narrative sources")
+    configured_modes = lookup_modes or {}
+    if configured_modes.keys() - runners.keys():
+        raise ValueError("lookup modes must match runner names")
+    modes = {source: configured_modes.get(source, "mcp") for source in runners}
+    inline_sources = {source for source, mode in modes.items() if mode == "inline"}
+    residual_risks = []
+    if inline_sources:
+        residual_risks.append(
+            f"Inline lookup is recall-limited. Each table contains at most "
+            f"{INLINE_CANDIDATE_LIMIT} concepts matched by a snapshot label or alternate "
+            "label across up to six words. Concepts expressed only by unmatched wording "
+            "or excluded by the cap are unavailable to those sources."
+        )
     per_document: dict[str, object] = {}
     tag_counts_by_source = {source: Counter(PanelReply().tag_counts()) for source in runners}
     predictions: dict[str, list[SpanAnnotation]] = {source: [] for source in runners}
@@ -57,6 +75,9 @@ def run_panel(
     tp = fp = fn = 0
     with lookup_workspace(ontology, output) as cwd:
         graph, digest = load_snapshot(cwd / "FOLIO.owl")
+        candidate_lookup = (
+            partial(inline_candidates, ExactLabelLookup(graph)) if inline_sources else None
+        )
 
         def is_class(iri: str) -> bool:
             node = graph[iri]
@@ -78,11 +99,14 @@ def run_panel(
             concept_exists=concept_exists,
             model_identities=model_identities,
             narrative_sources=narrative_sources,
+            inline_sources=inline_sources,
+            candidate_lookup=candidate_lookup,
             relocate=relocate,
         ):
             document = by_id[collected.document_id]
             votes = {name: reply.tags for name, reply in collected.replies.items()}
             result = merge_panel(votes)
+            # A partial merge can produce a review job. Only complete pairs contribute scores.
             paired = all(reply.succeeded for reply in collected.replies.values())
             if paired:
                 complete.add(document.document_id)
@@ -122,6 +146,8 @@ def run_panel(
         report = {
             "ontology_sha256": digest,
             "models": model_identities,
+            "lookup_modes": modes,
+            "residual_risks": residual_risks,
             "agreement": Counts(tp, fp, fn).to_json(),
             "coverage": {"complete": len(complete), "total": len(documents)},
             "tag_counts_by_source": tag_counts_by_source,
@@ -155,6 +181,13 @@ def main() -> None:
     )
     parser.add_argument("--claude-model", required=True)
     parser.add_argument("--codex-model", required=True)
+    for source in ("claude", "codex"):
+        parser.add_argument(
+            f"--{source}-lookup",
+            choices=("mcp", "inline"),
+            default="mcp",
+            help="FOLIO lookup tool or a recall-limited candidate table (default: %(default)s)",
+        )
     parser.add_argument(
         "--relocate",
         action="store_true",
@@ -177,8 +210,16 @@ def main() -> None:
     run_panel(
         documents,
         {
-            "claude": LookupClaudeRunner(args.claude_model),
-            "codex": LookupCodexRunner(args.codex_model),
+            "claude": (
+                LookupClaudeRunner(args.claude_model, lookup_mode="inline")
+                if args.claude_lookup == "inline"
+                else LookupClaudeRunner(args.claude_model)
+            ),
+            "codex": (
+                LookupCodexRunner(args.codex_model, lookup_mode="inline")
+                if args.codex_lookup == "inline"
+                else LookupCodexRunner(args.codex_model)
+            ),
         },
         ontology=args.ontology,
         template=args.prompt.read_text(encoding="utf-8"),
@@ -186,6 +227,7 @@ def main() -> None:
         model_identities={"claude": args.claude_model, "codex": args.codex_model},
         passage_gold=gold,
         narrative_sources=sources,
+        lookup_modes={"claude": args.claude_lookup, "codex": args.codex_lookup},
         relocate=args.relocate,
     )
 

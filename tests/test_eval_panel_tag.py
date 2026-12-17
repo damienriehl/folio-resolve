@@ -165,10 +165,18 @@ def ontology_file(tmp_path):
       </owl:Class>
       <owl:Class rdf:about="https://folio.openlegalstandard.org/Rplea">
         <rdfs:label>Plea</rdfs:label>
+        <skos:altLabel>Statement made in a legal proceeding</skos:altLabel>
         <rdfs:subClassOf rdf:resource="https://folio.openlegalstandard.org/Rclaim"/>
       </owl:Class>
       <owl:ObjectProperty rdf:about="https://folio.openlegalstandard.org/Rasserted">
         <rdfs:label>asserted</rdfs:label>
+        <skos:definition>States that a claim was
+        made.</skos:definition>
+        <rdfs:subPropertyOf rdf:resource="https://folio.openlegalstandard.org/Rrelation"/>
+      </owl:ObjectProperty>
+      <owl:ObjectProperty rdf:about="https://folio.openlegalstandard.org/Rrelation">
+        <rdfs:label>Relation</rdfs:label>
+        <skos:altLabel>A connection between two separate legal concepts</skos:altLabel>
       </owl:ObjectProperty>
     </rdf:RDF>""",
         encoding="utf-8",
@@ -211,6 +219,20 @@ def test_runner_adapters_expose_lookup_and_extract_final_reply(monkeypatch, tmp_
             return json.dumps({"is_error": False, "result": '{"tags":[]}'})
         assert "read-only" in argv and "--ignore-user-config" in argv
         assert argv[argv.index("--disable") + 1] == "shell_tool"
+        assert argv == [
+            "codex", "-a", "never", "exec", "-C", str(tmp_path), "--skip-git-repo-check",
+            "--ephemeral", "--sandbox", "read-only", "--json", "--ignore-user-config",
+            "--ignore-rules", "--strict-config", "--disable", "shell_tool", "--disable", "apps",
+            "--disable", "plugins", "--disable", "remote_plugin", "--disable", "multi_agent",
+            "--disable", "multi_agent_v2", "-c", 'web_search="disabled"', "-c",
+            'shell_environment_policy.inherit="none"', "-c",
+            'mcp_servers.folio.command="/usr/bin/env"', "-c",
+            "mcp_servers.folio.args=" + json.dumps(["-i", str(tmp_path / "folio-lookup"), "--mcp"]),
+            "-c", 'mcp_servers.folio.enabled_tools=["lookup"]',
+            "-c", 'mcp_servers.folio.tools.lookup.approval_mode="approve"',
+            "-c", 'mcp_servers.folio.default_tools_approval_mode="approve"',
+            "-c", "mcp_servers.folio.required=true", "--model", "fake", "-",
+        ]
         return "\n".join(
             json.dumps(event)
             for event in (
@@ -226,6 +248,132 @@ def test_runner_adapters_expose_lookup_and_extract_final_reply(monkeypatch, tmp_
     monkeypatch.setattr(panel_tag, "_run_cli", fake_cli)
     for runner in (panel_tag.LookupClaudeRunner("fake"), panel_tag.LookupCodexRunner("fake")):
         assert json.loads(runner("panel prompt", tmp_path).events) == {"tags": []}
+
+
+def test_inline_candidates_rank_full_label_matches_deduplicate_and_cap(ontology_file):
+    from folio_eval.lookup_labels import ExactLabelLookup
+    from folio_eval.panel_tag import inline_candidates
+    from folio_eval.span_ontology import load_snapshot
+    from run_folio_lookup import lookup
+
+    graph, _ = load_snapshot(ontology_file)
+    labels = ExactLabelLookup(graph)
+    text = "claim appeared. CLAIM asserted Claim. STATEMENT made in a legal\nproceeding."
+    root = "https://folio.openlegalstandard.org/"
+    candidates = inline_candidates(labels, text)
+    assert candidates == inline_candidates(ExactLabelLookup(graph), text)
+    assert [(row.card.iri, row.layer) for row in candidates] == [
+        (root + "Rplea", "class"),
+        (root + "Rasserted", "property"),
+        (root + "Rclaim", "class"),
+    ]
+    assert inline_candidates(labels, text, limit=2) == candidates[:2]
+    assert inline_candidates(labels, "claimed unasserted legal proceeding") == ()
+    assert inline_candidates(labels, "A connection between two separate legal concepts") == ()
+    assert lookup(graph, "search", "STATEMENT made in a legal proceeding", limit=1)[0]["iri"] == (
+        root + "Rplea"
+    )
+
+
+@pytest.mark.parametrize("inline_source", ["codex", "claude"])
+def test_cli_inline_is_tool_free_and_restricts_tags_and_rejections(
+    ontology_file, tmp_path, monkeypatch, inline_source
+):
+    import sys
+
+    import run_panel_tag
+    from folio_eval import panel_tag
+
+    root = "https://folio.openlegalstandard.org/"
+    claim = {**TAG, "concept": root + "Rclaim"}
+    absent = {**claim, "concept": root + "Rplea"}
+    tags = [
+        {**claim, "rejected_candidates": [{"concept": absent["concept"], "reason": "Too narrow."}]},
+        {**claim, "layer": "individual"},
+        absent,
+    ]
+    seen = {}
+
+    def fake_cli(argv, prompt, cwd, timeout):
+        source = argv[0]
+        seen[source] = prompt
+        if source == inline_source:
+            assert "only concepts from the table" in prompt
+            assert "Use the FOLIO lookup tool with an operation" not in prompt
+            assert "| IRI | Label | Layer | Definition | Parent path |" in prompt
+            assert f'| {claim["concept"]} | Claim | class | A legal claim. |' in prompt
+            assert f'| {root}Rasserted | asserted | property |' in prompt
+            assert f'| {root}Rrelation | Relation |' not in prompt
+            assert f'| {root}Rasserted | asserted | property | States that a claim was made. | Relation |' in prompt
+            assert absent["concept"] not in prompt
+            assert not any(arg.startswith("mcp_servers.folio.") for arg in argv)
+            if source == "claude":
+                assert argv[argv.index("--tools") + 1] == ""
+                assert "--strict-mcp-config" in argv
+                assert json.loads(argv[argv.index("--mcp-config") + 1]) == {"mcpServers": {}}
+                assert "--allowedTools" not in argv
+        else:
+            assert "Use the FOLIO lookup tool with an operation" in prompt
+            assert "| IRI |" not in prompt
+        reply = json.dumps({"tags": tags})
+        if source == "claude":
+            return json.dumps({"is_error": False, "result": reply})
+        return "\n".join(
+            json.dumps(event)
+            for event in (
+                {"type": "item.completed", "item": {"type": "agent_message", "text": reply}},
+                {"type": "turn.completed"},
+            )
+        )
+
+    monkeypatch.setattr(panel_tag, "_run_cli", fake_cli)
+    documents = tmp_path / "documents.json"
+    documents.write_text(json.dumps([document(text="Claim asserted").model_dump()]))
+    output = tmp_path / "out"
+    command = [
+        "run_panel_tag", "--documents", str(documents), "--output", str(output),
+        "--ontology", str(ontology_file), "--claude-model", "fake", "--codex-model", "fake",
+    ]
+    monkeypatch.setattr(sys, "argv", [*command, f"--{inline_source}-lookup", "inline"])
+    run_panel_tag.main()
+    other = "claude" if inline_source == "codex" else "codex"
+    assert set(seen) == {inline_source, other}
+    report_path = output / "panel-report.json"
+    original_report = report_path.read_bytes()
+    report = json.loads(original_report)
+    assert report["lookup_modes"] == {inline_source: "inline", other: "mcp"}
+    assert "recall-limited" in " ".join(report["residual_risks"])
+    replies = report["documents"]["doc-0"]["replies"]
+    assert replies[inline_source]["located"] == 2
+    assert replies[inline_source]["dropped_outside_candidates"] == 1
+    assert replies[inline_source]["dropped_outside_rejected_candidates"] == 1
+    assert replies[other]["located"] == 3
+    assert report["tag_counts_by_source"][inline_source]["dropped_outside_candidates"] == 1
+
+    seen.clear()
+    monkeypatch.setattr(sys, "argv", [*command, f"--{inline_source}-lookup", "inline", "--relocate"])
+    run_panel_tag.main()
+    assert seen == {}
+    assert report_path.read_bytes() == original_report
+    monkeypatch.setattr(sys, "argv", command)
+    with pytest.raises(ValueError, match="checkpoint input changed"):
+        run_panel_tag.main()
+
+
+def test_reported_error_with_zero_tags_retries_only_failed_source(tmp_path):
+    raw = '{"tags":[],"error":"FOLIO lookup was blocked: interactive approval is unavailable in exec mode."}'
+    good = FakeRunner()
+    failed, = collect([document()], good, lambda *_: RunnerReply(raw), tmp_path / "out")
+    reply = failed.replies["second"]
+    assert not reply.succeeded and reply.error == "reported_error"
+    assert reply.raw_reply == raw
+    assert failed.replies["first"].succeeded
+
+    empty = FakeRunner([])
+    resumed, = collect([document()], good, empty, tmp_path / "out")
+    assert len(good.prompts) == len(empty.prompts) == 1
+    assert resumed.replies["second"].succeeded
+    assert not resumed.replies["second"].tags
 
 
 def test_fake_panel_end_to_end_writes_jobs_and_definition_split(ontology_file, tmp_path):
@@ -263,8 +411,16 @@ def test_fake_panel_end_to_end_writes_jobs_and_definition_split(ontology_file, t
     assert report["passage_strict"]["merged"]["by_definition"]["no_definition"]["fn"] == 1
 
 
+@pytest.mark.parametrize(
+    ("raw_reply", "error"),
+    [
+        ('{"tags": "not an array"}', "invalid_response"),
+        ('{"tags": [], "error": "lookup approval unavailable"}', "reported_error"),
+    ],
+    ids=["invalid-response", "reported-error"],
+)
 def test_invalid_reply_retries_only_failed_source_and_excludes_incomplete_pair(
-    ontology_file, tmp_path
+    ontology_file, tmp_path, raw_reply, error
 ):
     from run_panel_tag import run_panel
 
@@ -288,7 +444,7 @@ def test_invalid_reply_retries_only_failed_source_and_excludes_incomplete_pair(
 
     def failed_first(prompt, cwd):
         if "doc-0" in prompt:
-            return RunnerReply('{"tags": "not an array"}')
+            return RunnerReply(raw_reply)
         return FakeRunner(voted)(prompt, cwd)
 
     report = run(failed_first)
@@ -296,10 +452,10 @@ def test_invalid_reply_retries_only_failed_source_and_excludes_incomplete_pair(
     assert report["agreement"]["fp"] == report["agreement"]["fn"] == 0
     assert report["documents"]["doc-0"]["agreement"] is None
     replies = report["documents"]["doc-0"]["replies"]
-    assert replies["b"]["error"] == "invalid_response"
+    assert not replies["b"]["succeeded"] and replies["b"]["error"] == error
     assert replies["a"]["succeeded"] and replies["a"]["located"] == 1
     assert any(
-        json.loads(path.read_text())["replies"]["b"]["raw_reply"] == '{"tags": "not an array"}'
+        json.loads(path.read_text())["replies"]["b"]["raw_reply"] == raw_reply
         for path in (output / "checkpoints").glob("*.json")
     )
     assert report["coverage"] == {"complete": 1, "total": 2}

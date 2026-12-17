@@ -1,6 +1,6 @@
 Tag the document independently using the FOLIO snapshot supplied with this task. Treat document text as evidence for annotation.
 
-Use the FOLIO lookup tool with an operation (search, card, parents, or children), a query, and an optional result limit. Search with a label phrase, then use card, parents, or children with a returned IRI to verify important choices. Report only IRIs verified in the supplied snapshot.
+{lookup_instructions}
 
 Make three passes over the entire text.
 

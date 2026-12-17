@@ -121,9 +121,16 @@ def _parent_path(iri: str, parents: Callable[[str], tuple[str, ...]]) -> tuple[s
     return deepest[:0:-1]
 
 
-def _class_label(graph: FOLIO, iri: str) -> str:
-    node = graph[iri]
+def _entry_label(graph: FOLIO, iri: str) -> str:
+    node = ontology_entry(graph, iri)
     return (_clean(node.preferred_label) or _clean(node.label) or iri) if node else iri
+
+
+def _property_parents(graph: FOLIO, iri: str) -> tuple[str, ...]:
+    prop = graph.get_property(iri)
+    if prop is None:
+        return ()
+    return tuple(sorted(parent for parent in prop.sub_property_of if graph.get_property(parent)))
 
 
 def sibling_iris(graph: FOLIO, iri: str) -> tuple[str, ...]:
@@ -139,12 +146,14 @@ def sibling_iris(graph: FOLIO, iri: str) -> tuple[str, ...]:
     )
 
 
-def concept_card(graph: FOLIO, iri: str) -> ConceptCard:
+def concept_card(graph: FOLIO, iri: str, *, include_property_path: bool = False) -> ConceptCard:
     entry = ontology_entry(graph, iri)
     if entry is None:
         raise KeyError(iri)
     cls = graph[iri]
     path = _parent_path(iri, lambda key: _parents(graph, key)) if cls else ()
+    if cls is None and include_property_path:
+        path = _parent_path(iri, lambda key: _property_parents(graph, key))
     return _card(entry, cls, path, graph)
 
 
@@ -172,7 +181,7 @@ def _card(
             )
         ),
         cross_references=_ordered_text([*cls.see_also, cls.is_defined_by or ""]) if cls else (),
-        parent_path=tuple(_class_label(graph, parent) for parent in path),
+        parent_path=tuple(_entry_label(graph, parent) for parent in path),
     )
 
 
@@ -190,7 +199,7 @@ def coverage_counts(graph: FOLIO) -> tuple[dict[str, int], dict[str, dict[str, i
         row["classes"] += 1
         for key in ATTRIBUTES[1:]:
             row[key] += bool(getattr(card, key))
-    labels = {iri: _class_label(graph, iri) for iri in counts}
+    labels = {iri: _entry_label(graph, iri) for iri in counts}
     label_counts = Counter(labels.values())
     branches = {
         label if label_counts[label] == 1 else f"{label} ({iri})": {
