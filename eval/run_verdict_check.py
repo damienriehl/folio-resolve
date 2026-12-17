@@ -52,15 +52,14 @@ def main() -> None:
         lookup = partial(concept_card, graph)
         verdicts: list[SpanAnnotation] = []
         for path in args.verdicts:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(payload, list):
-                parser.error(
-                    f"{path} has no original job ID to verify placements. "
-                    "Rerun the original panel with --relocate and re-export a native review."
+            try:
+                verdicts.extend(
+                    review_export_annotations(
+                        json.loads(path.read_bytes()), args.panel_jobs, by_id, digest,
+                    )
                 )
-            if args.panel_jobs is None:
-                parser.error("supply --panel-jobs for native folio-enrich review exports")
-            verdicts.extend(review_export_annotations(payload, args.panel_jobs, by_id, digest))
+            except (KeyError, OSError, TypeError, ValueError) as exc:
+                parser.error(f"{path} failed review validation ({exc})")
 
         def is_class(iri: str) -> bool:
             node = graph[iri]

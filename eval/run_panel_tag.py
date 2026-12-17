@@ -87,25 +87,26 @@ def _recover_publication(output: Path) -> None:
     predecessors = pending["predecessors"]
     current = jobs / pending["replacement"]
     staged = jobs / STAGED_JOB
-    if current.exists():
-        # The switch reached the replacement rename before interruption.
-        staged.unlink(missing_ok=True)
+    replacement_visible = current.exists()
+    # Older records cannot distinguish a pre-existing job from one just renamed.
+    had_current = pending.get("had_current", replacement_visible)
+    if any((jobs / name).exists() for name in predecessors) or not (
+        replacement_visible or _valid_staged_job(staged, current.stem, pending["document_id"])
+    ):
+        _rollback_publication(current, predecessors, had_current=had_current)
+        return
+    try:
+        if predecessors:
+            fsync_directory(archive)
+        if replacement_visible:
+            staged.unlink(missing_ok=True)
+        else:
+            staged.replace(current)
         fsync_directory(jobs)
         record.unlink()
-    elif not any((jobs / name).exists() for name in predecessors) and _valid_staged_job(
-        staged, current.stem, pending["document_id"]
-    ):
-        try:
-            if predecessors:
-                fsync_directory(archive)
-            staged.replace(current)
-            fsync_directory(jobs)
-            record.unlink()
-        except BaseException:
-            _rollback_publication(current, predecessors, had_current=False)
-            raise
-    else:
-        _rollback_publication(current, predecessors, had_current=False)
+    except BaseException:
+        _rollback_publication(current, predecessors, had_current=had_current)
+        raise
 
 
 def _publish_job(output: Path, document_id: str, job: dict[str, Any]) -> None:
@@ -137,6 +138,7 @@ def _publish_job(output: Path, document_id: str, job: dict[str, Any]) -> None:
                     "replacement": current.name,
                     "document_id": document_id,
                     "predecessors": predecessors,
+                    "had_current": had_current,
                 },
             )
             if not had_current:

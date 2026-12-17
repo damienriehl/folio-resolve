@@ -659,6 +659,7 @@ class LookupCodexRunner:
         argv.extend(["--model", self.model, "-"])
         answer = None
         completed_answer = None
+        active_turn = False
         last_type = None
         for line in _run_cli(argv, prompt, cwd, self.timeout).splitlines():
             if not line.strip():
@@ -668,16 +669,22 @@ class LookupCodexRunner:
                 raise ValueError("invalid Codex panel event")
             last_type = event["type"]
             if last_type in {"turn.started", "turn.failed"}:
+                active_turn = last_type == "turn.started"
                 answer = None
             elif last_type == "turn.completed":
+                if not active_turn:
+                    raise ValueError("Codex panel completion outside an active turn")
                 if answer is None:
                     raise ValueError("Codex panel turn returned no answer")
                 completed_answer, answer = answer, None
+                active_turn = False
             elif last_type == "item.completed":
                 item = event.get("item")
                 if not isinstance(item, dict) or not isinstance(item.get("type"), str):
                     raise ValueError("invalid Codex panel item")
                 if item["type"] == "agent_message":
+                    if not active_turn:
+                        raise ValueError("Codex panel message outside an active turn")
                     answer = item.get("text")
                     if not isinstance(answer, str):
                         raise ValueError("invalid Codex panel message")

@@ -384,6 +384,7 @@ def test_runner_adapters_expose_lookup_and_extract_final_reply(monkeypatch, tmp_
         return "\n".join(
             json.dumps(event)
             for event in (
+                {"type": "turn.started"},
                 {"type": "item.completed", "item": {"type": "mcp_tool_call"}},
                 {
                     "type": "item.completed",
@@ -499,6 +500,7 @@ def test_cli_inline_is_tool_free_and_restricts_tags_and_rejections(
         return "\n".join(
             json.dumps(event)
             for event in (
+                {"type": "turn.started"},
                 {"type": "item.completed", "item": {"type": "agent_message", "text": reply}},
                 {"type": "turn.completed"},
             )
@@ -545,6 +547,7 @@ def test_cli_inline_is_tool_free_and_restricts_tags_and_rejections(
         ("codex", '{"type":"item.completed","item":null}\n{"type":"turn.completed"}'),
         (
             "codex",
+            '{"type":"turn.started"}\n'
             '{"type":"item.completed","item":{"type":"agent_message","text":[]}}\n'
             '{"type":"turn.completed"}',
         ),
@@ -566,12 +569,18 @@ def test_cli_inline_is_tool_free_and_restricts_tags_and_rejections(
             '{"type":"item.completed","item":{"type":"agent_message","text":"{\\"tags\\":[]}"}}\n'
             '{"type":"turn.completed"}\n{"type":"turn.started"}\n{"type":"turn.completed"}',
         ),
+        (
+            "codex",
+            '{"type":"turn.started"}\n{"type":"turn.failed"}\n'
+            '{"type":"item.completed","item":{"type":"agent_message","text":"{\\"tags\\":[]}"}}\n'
+            '{"type":"turn.completed"}',
+        ),
     ],
     ids=[
         "null-event", "null-item", "non-string-answer", "non-object-response",
         "codex-decoder-recursion", "claude-decoder-recursion", "list-error-flag",
         "null-error-flag", "numeric-error-flag", "failed-turn-stale-answer",
-        "completed-turn-stale-answer",
+        "completed-turn-stale-answer", "message-after-failed-turn",
     ],
 )
 def test_malformed_provider_envelope_is_retryable(tmp_path, monkeypatch, provider, malformed):
@@ -580,7 +589,8 @@ def test_malformed_provider_envelope_is_retryable(tmp_path, monkeypatch, provide
     runner_class = panel.LookupCodexRunner if provider == "codex" else panel.LookupClaudeRunner
     answer = json.dumps({"tags": []})
     valid = (
-        json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": answer}})
+        '{"type": "turn.started"}\n'
+        + json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": answer}})
         + '\n{"type": "turn.completed"}'
         if provider == "codex" else json.dumps({"result": answer})
     )
@@ -775,14 +785,22 @@ def test_failed_first_job_sync_leaves_no_visible_job(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(
     ("has_prior", "damage", "finish"),
-    [(True, "", True), (True, "invalid", False), (True, "missing", False), (False, "", True)],
-    ids=["finish-replacement", "restore-on-invalid-stage", "restore-on-missing-stage", "finish-first"],
+    [
+        (True, "", True), (True, "invalid", False), (True, "missing", False), (False, "", True),
+        (False, "after-rename", False), (True, "after-rename", False),
+        (True, "preexisting", False),
+    ],
+    ids=[
+        "finish-replacement", "restore-on-invalid-stage", "restore-on-missing-stage", "finish-first",
+        "restore-first-on-recovery-sync-failure", "restore-prior-on-recovery-sync-failure",
+        "keep-preexisting-replacement-on-recovery-sync-failure",
+    ],
 )
 def test_panel_startup_recovers_interrupted_publication(
-    ontology_file, tmp_path, has_prior, damage, finish,
+    ontology_file, tmp_path, monkeypatch, has_prior, damage, finish,
 ):
+    import run_panel_tag as panel
     from folio_eval.enrich_job_export import enrich_job
-    from run_panel_tag import _publish_job, run_panel
 
     doc = document()
     jobs = tmp_path / "jobs"
@@ -797,8 +815,11 @@ def test_panel_startup_recovers_interrupted_publication(
     prior, replacement = job("prior"), job("replacement")
     prior_name = f"{prior['cache']['jobId']}.json"
     new_name = f"{replacement['cache']['jobId']}.json"
-    if has_prior:
-        _publish_job(tmp_path, doc.document_id, prior)
+    if damage == "preexisting":
+        panel._publish_job(tmp_path, doc.document_id, replacement)
+        (jobs / prior_name).write_text(json.dumps(prior))
+    elif has_prior:
+        panel._publish_job(tmp_path, doc.document_id, prior)
     candidate = tmp_path / "candidate.json"
     candidate.write_text(json.dumps(replacement))
     interrupted = subprocess.run(
@@ -811,7 +832,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, "eval")
-from run_panel_tag import _publish_job
+import run_panel_tag as panel
 
 directory, name, damage = sys.argv[1:]
 output = Path(directory)
@@ -820,6 +841,8 @@ replace = Path.replace
 
 def interrupt(path, destination):
     if destination == output / "jobs" / name:
+        if damage == "after-rename":
+            replace(path, destination)
         if damage == "invalid":
             payload = json.loads(path.read_text())
             payload["cache"]["job"]["status"] = "truncated"
@@ -829,23 +852,62 @@ def interrupt(path, destination):
         os._exit(73)
     return replace(path, destination)
 
+sync_directory = panel.fsync_directory
+
+def interrupt_sync(path):
+    if damage == "preexisting" and path == output / "jobs":
+        os._exit(73)
+    sync_directory(path)
+
 Path.replace = interrupt
-_publish_job(output, "doc-0", job)
+panel.fsync_directory = interrupt_sync
+panel._publish_job(output, "doc-0", job)
 """,
             str(tmp_path), new_name, damage,
         ],
         check=False,
     )
     assert interrupted.returncode == 73
-    assert not list(jobs.glob("*.json"))
+    recovery_sync_failure = damage in {"after-rename", "preexisting"}
+    assert sorted(path.name for path in jobs.glob("*.json")) == (
+        [new_name] if recovery_sync_failure else []
+    )
     assert (archive / prior_name).exists() == has_prior
 
     def restart():
-        run_panel(
+        panel.run_panel(
             [], dict.fromkeys(("a", "b"), FakeRunner(stop_after=0)),
             ontology=ontology_file, template=TEMPLATE, output=tmp_path,
             model_identities={"a": "fake", "b": "fake"}, passage_gold={},
         )
+
+    if recovery_sync_failure:
+        original_sync = panel.fsync_directory
+        injected = False
+
+        def fail_sync(path):
+            nonlocal injected
+            if path == jobs and not injected:
+                injected = True
+                raise OSError("injected recovery sync failure")
+            original_sync(path)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(panel, "fsync_directory", fail_sync)
+            with pytest.raises(OSError, match="injected recovery sync failure"):
+                restart()
+        assert {path.name for path in jobs.glob("*.json")} == (
+            ({prior_name} if has_prior else set()) | ({new_name} if damage == "preexisting" else set())
+        )
+        if has_prior:
+            assert json.loads((jobs / prior_name).read_bytes()) == prior
+        if damage == "preexisting":
+            assert json.loads((jobs / new_name).read_bytes()) == replacement
+        assert not (archive / prior_name).exists()
+        assert not (tmp_path / panel.PUBLICATION_RECORD).exists()
+        assert not (jobs / panel.STAGED_JOB).exists()
+        panel._publish_job(tmp_path, doc.document_id, replacement)
+        finish = True
 
     for _ in range(2):
         restart()
@@ -1363,6 +1425,7 @@ assert "doc-1" in sys.stdin.read()
 if Path(sys.argv[0]).name == "claude":
     print(json.dumps({"is_error":False,"result":'{"tags":[]}'}))
 else:
+    print(json.dumps({"type":"turn.started"}))
     print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":'{"tags":[]}'}}))
     print(json.dumps({"type":"turn.completed"}))
 """

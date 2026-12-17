@@ -19,6 +19,7 @@ from .concept_card import ConceptCard
 from .enrich_job_export import (
     enrich_job,
     enrich_tag_id,
+    job_content_id,
     panel_job_lock,
     require_current_placement_version,
     utf16_offsets,
@@ -85,18 +86,34 @@ def _read_panel_job(panel_jobs: Path, filename: str) -> bytes:
 
 def review_export_annotations(
     payload: object,
-    panel_jobs: Path,
+    panel_jobs: Path | None,
     documents: Mapping[str, SpanDocument],
     ontology_sha256: str,
 ) -> list[SpanAnnotation]:
     """Bind a folio-enrich review export to its original panel job and document."""
+    if isinstance(payload, list):
+        raise ValueError(
+            "Review rows have no original job ID to verify placements. "
+            "Rerun the original panel with --relocate and re-export a native review."
+        )
+    if panel_jobs is None:
+        raise ValueError("supply --panel-jobs for native folio-enrich review exports")
     export = _ReviewExport.model_validate(payload)
-    job = json.loads(_read_panel_job(panel_jobs, f"{export.job_id}.json"))["cache"]["job"]
+    try:
+        cache = json.loads(_read_panel_job(panel_jobs, f"{export.job_id}.json"))["cache"]
+    except FileNotFoundError as exc:
+        raise ValueError(f"original panel job {export.job_id} not found under {panel_jobs}") from exc
+    job = cache["job"]
     metadata = job["result"].get("metadata", {})
     require_current_placement_version(str(export.job_id), metadata)
-    document = documents[export.document_id]
+    document = documents.get(export.document_id)
+    if document is None:
+        raise ValueError(f"unknown review document ID {export.document_id}")
+    job_id = str(export.job_id)
     if (
-        job["id"] != str(export.job_id)
+        cache["jobId"] != job_id
+        or job["id"] != job_id
+        or job_content_id({key: value for key, value in job.items() if key != "id"}) != job_id
         or metadata["document_id"] != document.document_id
         or metadata["ontology_sha256"] != ontology_sha256
         or job["result"]["canonical_text"]["full_text"] != document.text
@@ -331,7 +348,14 @@ def publish_verdict_check(
     reasons: dict[SpanKey, list[str]] = defaultdict(list)
     alternatives: dict[SpanKey, list[RejectedCandidate]] = defaultdict(list)
     rows = []
-    for question in questions:
+    for question in sorted(
+        questions,
+        key=lambda question: (
+            question.kind,
+            tuple(sorted(tag.key for tag in question.tags)),
+            question.reason,
+        ),
+    ):
         rows.append(
             {
                 "kind": question.kind,

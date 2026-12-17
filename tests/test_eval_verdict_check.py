@@ -1,7 +1,11 @@
 import hashlib
 import json
+import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from select import select
+from threading import Event
 from uuid import NAMESPACE_URL, uuid5
 
 import pytest
@@ -296,6 +300,117 @@ def native_export(document, job):
     }
 
 
+@pytest.mark.parametrize(
+    "case",
+    ["bare", "no-jobs", "missing-job", "unversioned", "older", "relabeled", "job-id",
+     "text", "ontology", "span", "layer", "tag-id", "manual", "native", "multiple"],
+)
+def test_span_score_cli_checks_review_gold_provenance(tmp_path, monkeypatch, capsys, case):
+    import run_span_score as cli
+
+    doc = DOC.model_copy(update={"text": "counterclaim; claim"})
+    stale = tag(start=7, end=12)
+    correct = tag(start=14, end=19)
+    panel_job = enrich_job(
+        doc, [stale if case in {"unversioned", "older", "relabeled"} else correct],
+        card, ontology_sha256=HASH, is_class=lambda _: True,
+    )
+    cache = panel_job["cache"]
+    job = cache["job"]
+    metadata = job["result"]["metadata"]
+    if case == "unversioned":
+        del metadata["placement_version"]
+    elif case in {"older", "relabeled"}:
+        metadata["placement_version"] = PLACEMENT_VERSION - 1
+    elif case == "ontology":
+        metadata["ontology_sha256"] = "b" * 64
+    job.pop("id")
+    cache["jobId"] = job["id"] = job_content_id(job)
+    export = native_export(doc, panel_job)
+    (row,) = export["tags"]
+    if case == "job-id":
+        job["id"] = str(uuid5(NAMESPACE_URL, "different job"))
+    elif case == "relabeled":
+        metadata["placement_version"] = PLACEMENT_VERSION
+    elif case == "span":
+        row["span"] = {**row["span"], "start": 7, "end": 12}
+    elif case == "layer":
+        row["layer"] = "property"
+    elif case == "tag-id":
+        row["tag_id"] = str(uuid5(NAMESPACE_URL, "different tag"))
+    elif case == "text":
+        doc = doc.model_copy(update={"text": "counterclaim, claim"})
+
+    def save(path, payload):
+        path.write_text(json.dumps(payload))
+        return str(path)
+
+    jobs = tmp_path / "jobs"
+    jobs.mkdir()
+    if case != "missing-job":
+        save(jobs / f"{export['job_id']}.json", panel_job)
+    docs = [doc]
+    predictions = [correct]
+    gold_files = [
+        save(
+            tmp_path / "gold.json",
+            [stale.model_dump(mode="json")] if case in {"bare", "manual"} else export,
+        )
+    ]
+    if case == "multiple":
+        second = doc.model_copy(update={"document_id": "other"})
+        prediction = correct.model_copy(update={"document_id": second.document_id})
+        second_job = enrich_job(
+            second, [prediction], card, ontology_sha256=HASH, is_class=lambda _: True,
+        )
+        second_export = native_export(second, second_job)
+        save(jobs / f"{second_export['job_id']}.json", second_job)
+        docs.append(second)
+        predictions.append(prediction)
+        gold_files.append(save(tmp_path / "other-gold.json", second_export))
+    argv = [
+        "run_span_score",
+        "--documents", save(tmp_path / "documents.json", [item.model_dump(mode="json") for item in docs]),
+        "--predictions", save(tmp_path / "predictions.json", [item.model_dump(mode="json") for item in predictions]),
+        "--gold", *gold_files,
+        "--gold-mode", "manual" if case == "manual" else "review",
+    ]
+    if case not in {"bare", "no-jobs", "manual"}:
+        argv.extend(["--panel-jobs", str(jobs)])
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(cli, "load_snapshot", lambda _: (None, HASH))
+    monkeypatch.setattr(cli, "has_definition", lambda *_: True)
+    monkeypatch.setattr(cli, "immediate_neighbors", lambda *_: set())
+
+    if case in {"manual", "native", "multiple"}:
+        cli.main()
+        report = json.loads(capsys.readouterr().out)
+        assert report["gold_mode"] == ("manual" if case == "manual" else "review")
+        assert report["strict"]["overall"]["tp"] == {"manual": 0, "native": 1, "multiple": 2}[case]
+        assert report["strict"]["overall"]["fn"] == (case == "manual")
+    else:
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+        assert exc.value.code == 2
+        captured = capsys.readouterr()
+        expected = {
+            "bare": "no original job ID",
+            "no-jobs": "supply --panel-jobs",
+            "missing-job": export["job_id"],
+            "unversioned": "placement_version",
+            "older": "placement_version",
+            "relabeled": "panel job input changed",
+            "job-id": "panel job input changed",
+            "text": "panel job input changed",
+            "ontology": "panel job input changed",
+            "span": "does not match original panel tag",
+            "layer": "does not match original panel tag",
+            "tag-id": "does not match original panel tag",
+        }
+        assert expected[case] in captured.err
+        assert not captured.out
+
+
 @pytest.mark.parametrize(("version", "start"), [(None, 7), (0, 14)])
 @pytest.mark.parametrize("import_dir", ["jobs", "superseded"])
 def test_stale_archived_placement_cannot_reenter_verdict_check(tmp_path, version, start, import_dir):
@@ -360,6 +475,71 @@ def test_review_export_started_in_archive_finds_job_moved_during_lookup(tmp_path
     assert destination.is_file()
 
 
+@pytest.mark.parametrize("import_dir", ["jobs", "superseded"])
+def test_review_export_waits_for_panel_writer_after_archive(tmp_path, import_dir):
+    from run_panel_tag import _publish_job
+
+    prior = enrich_job(DOC, [tag()], card, ontology_sha256=HASH, is_class=lambda _: True)
+    replacement = enrich_job(
+        DOC, [tag(agreed=True)], card, ontology_sha256=HASH, is_class=lambda _: True,
+    )
+    export = native_export(DOC, prior)
+    _publish_job(tmp_path, DOC.document_id, prior)
+    candidate = tmp_path / "candidate.json"
+    candidate.write_text(json.dumps(replacement))
+    script = r"""
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, "eval")
+from run_panel_tag import _publish_job
+
+output, candidate = map(Path, sys.argv[1:])
+replace = Path.replace
+
+def pause_after_archive(path, destination):
+    result = replace(path, destination)
+    if destination.parent == output / "superseded":
+        print("archived", flush=True)
+        assert sys.stdin.readline() == "continue\n"
+    return result
+
+Path.replace = pause_after_archive
+job = json.loads(candidate.read_bytes())
+_publish_job(output, "motion", job)
+"""
+    entered = Event()
+
+    def read():
+        entered.set()
+        return review_export_annotations(
+            export, tmp_path / import_dir, {DOC.document_id: DOC}, HASH,
+        )
+
+    with (
+        ThreadPoolExecutor(max_workers=1) as readers,
+        subprocess.Popen(
+            [sys.executable, "-c", script, str(tmp_path), str(candidate)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        ) as writer,
+    ):
+        assert writer.stdin is not None and writer.stdout is not None
+        try:
+            assert select([writer.stdout], [], [], 5)[0], "writer never reached the archive rename"
+            assert writer.stdout.readline() == "archived\n"
+            assert not list((tmp_path / "jobs").glob("*.json"))
+            assert (tmp_path / "superseded" / f"{export['job_id']}.json").exists()
+            reading = readers.submit(read)
+            assert entered.wait(timeout=5)
+            with pytest.raises(TimeoutError):
+                reading.result(timeout=0.25)
+        finally:
+            writer.communicate(input="continue\n", timeout=5)
+        assert writer.returncode == 0
+        assert reading.result(timeout=5) == [tag(final="claim")]
+
+
 def test_verdict_check_cli_refuses_unbound_annotation_export(tmp_path, monkeypatch, capsys):
     import run_verdict_check as cli
 
@@ -396,6 +576,18 @@ def test_independent_questions_keep_job_id_when_provider_reverses_order(tmp_path
     first = publish(tags, FakeRunner(questions), tmp_path / "first")
     reversed_report = publish(tags, FakeRunner(questions[::-1]), tmp_path / "reversed")
     assert first["job_ids"] == reversed_report["job_ids"]
+
+
+def test_overlapping_questions_keep_report_and_jobs_when_provider_reverses_order(tmp_path):
+    questions = [
+        {"kind": "definition_conflict", "ids": ["v1"], "reason": "Check the first claim."},
+        {"kind": "inconsistent_phrase", "ids": ["v1", "v2"], "reason": "Compare the claims."},
+    ]
+    tags = [tag(), tag(concept="petition", start=15, end=20)]
+    first = publish(tags, FakeRunner(questions), tmp_path / "first")
+    reversed_report = publish(tags, FakeRunner(questions[::-1]), tmp_path / "reversed")
+    assert first["job_ids"] == reversed_report["job_ids"]
+    assert first == reversed_report
 
 
 def test_questioned_verdict_metadata_is_included_in_job_id(tmp_path):
