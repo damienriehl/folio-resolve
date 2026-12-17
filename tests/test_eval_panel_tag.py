@@ -51,7 +51,13 @@ def collected_reply(raw):
     )
 
 
+def single_object_runner(run):
+    run.collection_kind = "single_object"
+    return run
+
+
 class FakeRunner:
+    collection_kind = "single_object"
     def __init__(self, tag=TAG, stop_after=None):
         self.tag = tag
         self.stop_after = stop_after
@@ -780,7 +786,7 @@ def test_legacy_failed_turn_cannot_produce_review_gold(
 def test_reported_error_with_zero_tags_retries_only_failed_source(tmp_path):
     raw = '{"tags":[],"error":"FOLIO lookup was blocked: interactive approval is unavailable in exec mode."}'
     good = FakeRunner()
-    failed, = collect([document()], good, lambda *_: collected_reply(raw), tmp_path / "out")
+    failed, = collect([document()], good, single_object_runner(lambda *_: collected_reply(raw)), tmp_path / "out")
     reply = failed.replies["second"]
     assert not reply.succeeded and reply.error == "reported_error"
     assert reply.raw_reply == raw
@@ -812,7 +818,7 @@ def test_reported_error_with_a_claim_keeps_checkpoint_but_excludes_vote(ontology
         job = json.loads((output / "jobs" / f"{report['job_id']}.json").read_text())
         return report, job["cache"]["job"]["result"]
 
-    report, result = run(lambda *_: collected_reply(raw))
+    report, result = run(single_object_runner(lambda *_: collected_reply(raw)))
     assert report["agreement"] is None
     assert report["replies"]["b"]["error"] == "reported_error"
     assert result["metadata"]["review_source"]["reply_completion"] == {"a": True, "b": False}
@@ -826,7 +832,9 @@ def test_reported_error_with_a_claim_keeps_checkpoint_but_excludes_vote(ontology
     saved["replies"]["b"].pop("reply_version", None)
     saved["replies"]["b"]["error"] = None
     checkpoint.write_text(json.dumps(saved))
-    relocated, _ = run(lambda *_: pytest.fail("relocate called a runner"), relocate=True)
+    relocated, _ = run(
+        single_object_runner(lambda *_: pytest.fail("relocate called a runner")), relocate=True,
+    )
     assert relocated == report
     saved = json.loads(checkpoint.read_bytes())
     # Current stage markers alone cannot make a reply from an old harness reusable.
@@ -904,6 +912,7 @@ def test_resume_exports_only_current_job_and_preserves_superseded_ids(ontology_f
         )
         return json.loads((out / "panel-report.json").read_text())
 
+    @single_object_runner
     def failed_only_gold(prompt, cwd):
         return FakeRunner({**vote, "quote": "Other"} if "doc-0" in prompt else vote)(prompt, cwd)
 
@@ -1452,6 +1461,7 @@ def test_panel_job_completion_distinguishes_failed_replies_from_zero_tags(owl_fi
     monkeypatch.setattr(panel, "load_snapshot", lambda _: (None, HASH))
     prompts = []
 
+    @single_object_runner
     def run(prompt, cwd):
         prompts.append(prompt)
         assert "family" not in prompt and "filing" not in prompt
@@ -1519,6 +1529,7 @@ def test_invalid_reply_retries_only_failed_source_and_excludes_incomplete_pair(
         )
         return json.loads((output / "panel-report.json").read_text())
 
+    @single_object_runner
     def failed_first(prompt, cwd):
         if "doc-0" in prompt:
             return collected_reply(raw_reply)
@@ -1630,6 +1641,7 @@ def test_cli_relocates_stored_raw_reply_to_identical_output(ontology_file, tmp_p
     report.unlink()
     job.unlink()
 
+    @single_object_runner
     def unexpected_call(*args):
         pytest.fail("relocation must not call a panel runner")
 
@@ -1908,8 +1920,11 @@ def test_v3_policy_blocks_proposed_rules_and_binds_the_digest(owl_file, tmp_path
             assert f"{key}: {rule['rule']}" in block
     report = json.loads((output / "panel-report.json").read_text())
     assert report["policy_sha256"] == digest
+    assert (report["prompt_template"], report["policy_status"]) == ("v3", "proposed")
     (job,) = (output / "jobs").glob("*.json")
-    assert json.loads(job.read_text())["cache"]["job"]["result"]["metadata"]["review_source"]["policy_sha256"] == digest
+    marker = json.loads(job.read_text())["cache"]["job"]["result"]["metadata"]["review_source"]
+    assert marker["policy_sha256"] == digest
+    assert (marker["prompt_template"], marker["policy_status"]) == ("v3", "proposed")
 
     # An approval changes the policy pin even when the exact prompt rules stay the same.
     policy = json.loads(raw_policy)
@@ -1926,6 +1941,7 @@ def test_v3_policy_blocks_proposed_rules_and_binds_the_digest(owl_file, tmp_path
     cli.main()
     approved_report = json.loads((tmp_path / "approved-panel" / "panel-report.json").read_text())
     assert approved_report["policy_sha256"] == hashlib.sha256(approved.read_bytes()).hexdigest()
+    assert approved_report["policy_status"] == "approved"
     assert all(runner.prompts[0] == runner.prompts[1] for runner in runners.values())
 
 
@@ -1958,10 +1974,56 @@ def test_checkpoint_evidence_is_bound_to_answer_and_expected_provider(tmp_path, 
         template=TEMPLATE, cwd=tmp_path, checkpoint_dir=out, ontology_sha256=HASH,
         concept_exists=concept_exists, relocate=True,
     ))
-    assert rebuilt.replies["first"].completion is True
-    assert rebuilt.replies["second"].completion is None
+    assert rebuilt.replies["first"].completion("single_object") is True
+    assert rebuilt.replies["second"].completion("single_object") is None
     assert rebuilt.replies["second"].error == "unverified"
 
     (resumed,) = collect([document()], FakeRunner(stop_after=0), runner, out)
     assert resumed.replies["second"].raw_reply == answer
-    assert resumed.replies["second"].completion is True
+    assert resumed.replies["second"].completion("single_object") is True
+
+
+def test_wrapped_provider_without_kind_is_refused_before_checkpoint_access(tmp_path, monkeypatch):
+    from functools import partial
+
+    from folio_eval import panel_tag
+
+    out = tmp_path / "checkpoints"
+    wrapped = partial(panel_tag.LookupClaudeRunner("fake", lookup_mode="inline"))
+    with pytest.raises(ValueError, match=r"second.*collection_kind"):
+        collect([], FakeRunner(stop_after=0), wrapped, out)
+    assert not out.exists()
+
+    events = [
+        {"type": "turn.started"},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": '{"tags":[]}'}},
+        {"type": "turn.completed"},
+    ]
+    doc = document()
+    monkeypatch.setattr(panel_tag, "_run_cli", lambda *_: "\n".join(map(json.dumps, events)))
+    collect([doc], FakeRunner([]), panel_tag.LookupCodexRunner("fake", lookup_mode="inline"), out)
+    (path,) = out.glob("*.json")
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match=r"second.*collection_kind"):
+        collect([doc], FakeRunner(stop_after=0), wrapped, out)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("cached_tags", ["edited", "invalid"])
+def test_resume_reparses_verified_answer_instead_of_trusting_cached_tags(tmp_path, cached_tags):
+    out = tmp_path / "checkpoints"
+    doc = document()
+    collect([doc], FakeRunner(), FakeRunner(), out)
+    (path,) = out.glob("*.json")
+    saved = json.loads(path.read_text())
+    reply = saved["replies"]["second"]
+    reply["tags"][0]["confidence"] = 0.01
+    if cached_tags == "invalid":
+        reply["tags"] = ["stale schema"]
+        # Version 3 collection evidence remains valid on a version 4 resume.
+        reply["harness_version"] = reply["collection"]["harness_version"] = 3
+    path.write_text(json.dumps(saved))
+
+    (resumed,) = collect([doc], FakeRunner(stop_after=0), FakeRunner(stop_after=0), out)
+    assert resumed.replies["second"].tags[0].confidence == TAG["confidence"]
+    assert json.loads(path.read_text())["replies"]["second"]["tags"][0]["confidence"] == TAG["confidence"]

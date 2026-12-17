@@ -13,7 +13,7 @@ from uuid import NAMESPACE_URL, uuid5
 import pytest
 from folio_eval.concept_card import ConceptCard
 from folio_eval.enrich_job_export import enrich_job, job_content_id, job_content_marker
-from folio_eval.harness_version import HARNESS_VERSION
+from folio_eval.harness_version import HARNESS_VERSION, MIN_REVIEW_JOB_VERSION
 from folio_eval.panel_tag import PLACEMENT_VERSION, parse_panel_reply
 from folio_eval.span_schema import LineageStep, RejectedCandidate, SpanAnnotation, SpanDocument
 from folio_eval.span_score import score_spans
@@ -159,9 +159,11 @@ def test_definition_conflict_preserves_reason_in_the_review_job(tmp_path):
     (path,) = (tmp_path / "jobs").glob("*.json")
     (row,) = json.loads(path.read_text())["cache"]["job"]["result"]["annotations"]
     assert [concept["folio_iri"] for concept in row["concepts"]] == ["claim"]
-    assert row["review_reason"] == "The sentence describes a pending request."
+    assert "review_reason" not in row
+    assert "The sentence describes a pending request." in row["concepts"][0]["reason"]
     assert any(
-        step["action"] == "questioned" and "pending request" in step["reasoning"]
+        step["stage"] == "branch_judge" and step["action"] == "identified"
+        and "pending request" in step["reasoning"]
         for step in row["lineage"]
     )
 
@@ -198,7 +200,8 @@ def test_coalesced_swap_and_confirmation_keep_both_tags_backups_and_reasons(tmp_
     assert backups["d"]["reason"] == "First reason. / Second reason."
     assert backups["d"]["sources"] == ["first", "second"]
     assert backups["e"]["reason"] == "Distinct backup."
-    assert row["review_reason"] == "Revisit the swap. Revisit the confirmation."
+    assert "review_reason" not in row
+    assert "Revisit the swap. Revisit the confirmation." in row["concepts"][0]["reason"]
 
 
 def test_distinct_phrases_cannot_be_reported_as_one_inconsistency(tmp_path):
@@ -1143,7 +1146,7 @@ def test_span_score_cli_checks_review_gold_provenance(tmp_path, monkeypatch, cap
     if case == "unversioned":
         del marker["harness_version"]
     elif case in {"older", "relabeled"}:
-        marker["harness_version"] = HARNESS_VERSION - 1
+        marker["harness_version"] = MIN_REVIEW_JOB_VERSION - 1
     elif case == "older-placement":
         marker["placement_version"] = metadata["placement_version"] = PLACEMENT_VERSION - 1
     elif case == "ontology":
@@ -1579,3 +1582,131 @@ def test_native_all_layer_review_imports_property_and_nullable_class_swaps(tmp_p
     original["primary"] = None if primary is not None else original["backups"][0]
     with pytest.raises(ValueError, match="original_record does not match"):
         review_export_annotations(*args)
+
+
+@pytest.mark.parametrize("entry_point", ["run_span_score", "run_verdict_check"])
+def test_review_policy_groups_are_reported_and_never_combined(tmp_path, monkeypatch, capsys, entry_point):
+    from importlib import import_module
+
+    cli = import_module(entry_point)
+    policy_digest = "b" * 64
+    old = DOC.model_copy(update={"document_id": "legacy"})
+    preview = DOC.model_copy(update={"document_id": "proposed"})
+    docs = [old, preview]
+
+    def save(name, payload):
+        path = tmp_path / name
+        path.write_text(json.dumps(payload))
+        return str(path)
+
+    reviews = []
+    predictions = []
+    for document in docs:
+        original = tag().model_copy(update={"document_id": document.document_id})
+        policy = {} if document == old else {
+            "prompt_template": "v3", "policy_sha256": policy_digest, "policy_status": "proposed",
+        }
+        job = completed_panel_job(
+            document, [original], card, ontology_sha256=HASH,
+            is_class=lambda _: True, additional_metadata=policy,
+        )
+        reviewed = native_export(document, job)
+        job_file(tmp_path, reviewed["job_id"]).write_text(json.dumps(job))
+        reviews.append(save(f"{document.document_id}.json", reviewed))
+        predictions.append(original.model_dump(mode="json"))
+
+    argv = [
+        entry_point, "--documents", save("documents.json", [doc.model_dump(mode="json") for doc in docs]),
+        "--panel-jobs", str(tmp_path / "jobs"),
+    ]
+    jobs_checked = []
+    if entry_point == "run_span_score":
+        argv += ["--gold-mode", "review", "--predictions", save("predictions.json", predictions), "--gold"]
+        monkeypatch.setattr(cli, "has_definition", lambda *_: True)
+        monkeypatch.setattr(cli, "immediate_neighbors", lambda *_: set())
+    else:
+        ontology = tmp_path / "ontology.owl"
+        ontology.touch()
+        argv += [
+            "--output", str(tmp_path / "verdicts"), "--runner", "codex", "--model", "fake",
+            "--ontology", str(ontology), "--verdicts",
+        ]
+
+        def check(documents, verdicts, *_args, **_kwargs):
+            jobs_checked.append([doc.document_id for doc in documents])
+            assert {tag.document_id for tag in verdicts} == set(jobs_checked[-1])
+            return ()
+
+        monkeypatch.setattr(cli, "check_verdicts", check)
+    monkeypatch.setattr(cli, "load_snapshot", lambda _: (None, HASH))
+
+    monkeypatch.setattr(sys, "argv", [*argv, *reviews])
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+    assert error.value.code == 2
+    message = capsys.readouterr().err
+    assert all(part in message for part in ("--by-policy", "no policy", "legacy", "proposed", policy_digest))
+    assert not jobs_checked
+
+    monkeypatch.setattr(sys, "argv", [*argv, *reviews, "--by-policy", "--require-settled-policy"])
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+    assert error.value.code == 2
+    assert "preview — not gold" in capsys.readouterr().err
+    assert not jobs_checked
+
+    monkeypatch.setattr(sys, "argv", [*argv, *reviews, "--by-policy"])
+    cli.main()
+    if entry_point == "run_span_score":
+        report = json.loads(capsys.readouterr().out)
+        assert "strict" not in report
+    else:
+        report = json.loads((tmp_path / "verdicts" / "verdict-check.json").read_text())
+        assert "questions" not in report
+        assert jobs_checked == [["legacy"], ["proposed"]]
+    legacy_group, preview_group = report["policy_groups"]
+    assert legacy_group["policy"]["label"] == "no policy"
+    assert legacy_group["documents"] == ["legacy"]
+    assert preview_group["policy"]["label"] == "preview — not gold"
+    assert preview_group["policy"]["policy_sha256"] == policy_digest
+    assert preview_group["documents"] == ["proposed"]
+    if entry_point == "run_span_score":
+        for group in (legacy_group, preview_group):
+            assert group["strict"]["overall"]["tp"] == 1
+        for table in ("strict", "lenient"):
+            assert preview_group[table]["label"] == "preview — not gold"
+            assert preview_group[table]["by_gold_source"]["human_reviewed"]["label"] == "preview — not gold"
+        monkeypatch.setattr(sys, "argv", [*argv, reviews[1], "--allow-unreviewed"])
+        cli.main()
+        preview_only = json.loads(capsys.readouterr().out)
+        assert preview_only["policy"] == preview_group["policy"]
+        assert "strict" not in preview_only and "lenient" not in preview_only
+        assert preview_only["review_coverage"]["scored"] == 0
+        assert preview_only["policy_groups"] == [preview_group]
+
+
+@pytest.mark.parametrize("policy_sha256", [None, "b" * 64], ids=["v2", "v3"])
+def test_harness_v3_jobs_remain_readable_without_inferred_approval(tmp_path, monkeypatch, policy_sha256):
+    from folio_eval import enrich_job_export
+    from folio_eval.verdict_check import ReviewPolicy, load_review_snapshots
+
+    monkeypatch.setattr(enrich_job_export, "HARNESS_VERSION", 3)
+    metadata = {"policy_sha256": policy_sha256} if policy_sha256 else {}
+    job = completed_panel_job(
+        DOC, [tag()], card, ontology_sha256=HASH, is_class=lambda _: True,
+        additional_metadata=metadata,
+    )
+    export = native_export(DOC, job)
+    job_file(tmp_path, export["job_id"]).write_text(json.dumps(job))
+    review = tmp_path / "review.json"
+    review.write_text(json.dumps(export))
+
+    snapshot = load_review_snapshots([review], tmp_path / "jobs", {DOC.document_id: DOC}, HASH)[DOC.document_id]
+    assert snapshot.annotations[0].reviewer_verdict == "confirmed"
+    assert not snapshot.gold_eligible(ReviewPolicy("v3", policy_sha256, "approved"))
+    if policy_sha256:
+        assert snapshot.policy == ReviewPolicy("v3", policy_sha256, "proposed")
+        assert not snapshot.gold_eligible(snapshot.policy)
+    else:
+        assert snapshot.policy == ReviewPolicy("v2")
+        assert snapshot.gold_eligible(snapshot.policy)

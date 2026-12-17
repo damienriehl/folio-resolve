@@ -243,9 +243,21 @@ def test_three_layer_candidates_match_pinned_review_models(tmp_path):
         "relationship": "instance_of", "confidence": 0.95,
         "reason": "The identified clerk.", "sources": ["right"],
     }
-    assert no_class["alternates"] == clerk["class_links"] == [expected_link]
+    assert no_class["alternates"] == [expected_link]
+    (clerk_link,) = clerk["class_links"]
+    assert clerk_link == {
+        **expected_link,
+        "reason": "The identified clerk. / No class (left) — No verified class.",
+        "sources": ["right", "left"],
+    }
     assert clerk["alternates"] == [None]
     assert single["class_links"] == [] and single["alternates"] == []
+    assert {(step["stage"], step["action"]) for step in annotation["lineage"]} == {
+        ("llm_concept", "identified"), ("reconciliation", "merged"),
+    }
+    assert {step["stage"] for step in result["metadata"]["span_annotations"][0]["lineage"]} == {
+        "panel_tag", "panel_merge",
+    }
     assert result["metadata"]["enrich_revision"] == "73c9e106bc7b81bd88f73336633a3d45f6e9540d"
 
     # A standalone folio-resolve checkout still exercises the field contract above.
@@ -277,7 +289,12 @@ assert filed.alternates[0].domain_iris == ["https://example.org/agent"]
 assert filed.alternates[0].sources == ["right"]
 no_class, clerk, single = map(Individual.model_validate, result["individuals"])
 assert no_class.primary_class_link is single.primary_class_link is None
-assert no_class.alternates[0] == clerk.primary_class_link
+assert no_class.alternates[0].folio_iri == clerk.primary_class_link.folio_iri
+assert clerk.primary_class_link.reason == "The identified clerk. / No class (left) — No verified class."
+assert clerk.primary_class_link.sources == ["right", "left"]
+assert {(event.stage, event.action) for event in annotation.lineage} == {
+    ("llm_concept", "identified"), ("reconciliation", "merged"),
+}
 assert clerk.primary_class_link.annotation_id == annotation.id
 assert clerk.alternates == [None]
 """],

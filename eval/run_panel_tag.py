@@ -19,7 +19,7 @@ from folio_eval.enrich_job_export import (
     panel_job_lock,
     parse_job_cache,
 )
-from folio_eval.harness_version import require_current_harness_version
+from folio_eval.harness_version import require_supported_job_version
 from folio_eval.lookup_labels import ExactLabelLookup
 from folio_eval.panel_merge import merge_panel, tag_counts_by_layer
 from folio_eval.panel_tag import (
@@ -32,6 +32,7 @@ from folio_eval.panel_tag import (
     collect_panel,
     inline_candidates,
     lookup_workspace,
+    runner_collection_kinds,
 )
 from folio_eval.resolve_labels import folio_cache_file
 from folio_eval.span_ontology import has_definition, load_snapshot
@@ -60,10 +61,10 @@ class _PolicyRule(SpanRecord):
     rule: Nonempty
 
 
-def _render_policy(template: str, allow_proposed: bool) -> tuple[str, str | None]:
+def _render_policy(template: str, allow_proposed: bool) -> tuple[str, dict[str, str]]:
     marker = "{tagging_policy}"
     if marker not in template:
-        return template, None
+        return template, {"prompt_template": "v2"}
     if template.count(marker) != 1:
         raise TaggingPolicyError("the v3 prompt requires exactly one tagging policy placeholder")
     try:
@@ -80,7 +81,11 @@ def _render_policy(template: str, allow_proposed: bool) -> tuple[str, str | None
             "Approve these rules or pass --allow-proposed-policy."
         )
     block = "\n".join(f"{key}: {policy[key].rule}" for key in POLICY_KEYS)
-    return template.replace(marker, block), hashlib.sha256(raw).hexdigest()
+    return template.replace(marker, block), {
+        "prompt_template": "v3",
+        "policy_sha256": hashlib.sha256(raw).hexdigest(),
+        "policy_status": "proposed" if proposed else "approved",
+    }
 
 
 def _valid_staged_job(staged: Path, job_id: str, document_id: str) -> bool:
@@ -90,7 +95,7 @@ def _valid_staged_job(staged: Path, job_id: str, document_id: str) -> bool:
         metadata = job["result"]["metadata"]
         if metadata["document_id"] != document_id:
             return False
-        require_current_harness_version(job_id, metadata.get(REVIEW_SOURCE_KEY))
+        require_supported_job_version(job_id, metadata.get(REVIEW_SOURCE_KEY))
         body = {key: value for key, value in job.items() if key != "id"}
         return bool(
             cache["jobId"] == job["id"] == job_id == job_content_id(body)
@@ -223,8 +228,8 @@ def run_panel(
     relocate: bool = False,
     allow_proposed_policy: bool = False,
 ) -> None:
-    template, policy_sha256 = _render_policy(template, allow_proposed_policy)
-    policy_metadata = {"policy_sha256": policy_sha256} if policy_sha256 is not None else {}
+    collection_kinds = runner_collection_kinds(runners)
+    template, policy_metadata = _render_policy(template, allow_proposed_policy)
     by_id = {doc.document_id: doc for doc in documents}
     if len(by_id) != len(documents):
         raise ValueError("duplicate document IDs")
@@ -297,11 +302,11 @@ def run_panel(
             candidate_lookup=candidate_lookup,
             legacy_candidate_lookups=legacy_candidate_lookups,
             relocate=relocate,
-            policy_sha256=policy_sha256,
+            policy_sha256=policy_metadata.get("policy_sha256"),
         ):
             document = by_id[collected.document_id]
             reply_completion = dict.fromkeys(runners, None) | {
-                name: reply.completion
+                name: reply.completion(collection_kinds[name])
                 for name, reply in collected.replies.items()
             }
             votes = {
@@ -319,7 +324,11 @@ def run_panel(
                 merged_tags.extend(result.tags)
                 for source, tags in votes.items():
                     predictions[source].extend(tags)
-            metadata: dict[str, object] = {"reply_completion": reply_completion, **policy_metadata}
+            metadata: dict[str, object] = {
+                "reply_completion": reply_completion,
+                "collection_kinds": collection_kinds,
+                **policy_metadata,
+            }
             if document.family is not None:
                 metadata["family"] = document.family
             job = enrich_job(
@@ -359,6 +368,7 @@ def run_panel(
             **policy_metadata,
             "ontology_sha256": digest,
             "models": model_identities,
+            "collection_kinds": collection_kinds,
             "lookup_modes": modes,
             "residual_risks": residual_risks,
             "agreement": Counts(tp, fp, fn).to_json(),

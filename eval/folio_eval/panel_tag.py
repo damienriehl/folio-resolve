@@ -274,14 +274,24 @@ class NonErrorResult(SpanRecord):
 CollectionKind = Literal["event_stream", "single_object"]
 
 
+def runner_collection_kinds(runners: Mapping[str, Runner]) -> dict[str, CollectionKind]:
+    kinds: dict[str, CollectionKind] = {}
+    for source, runner in runners.items():
+        kind = getattr(runner, "collection_kind", None)
+        if kind not in ("event_stream", "single_object"):
+            raise ValueError(f"runner {source} must declare a valid collection_kind")
+        kinds[source] = kind
+    return kinds
+
+
 class CollectionEvidence(SpanRecord):
     harness_version: int
     completion: Annotated[CompletedTurn | NonErrorResult, Field(discriminator="kind")]
 
-    def verifies(self, answer: str, expected_kind: CollectionKind | None = None) -> bool:
+    def verifies(self, answer: str, expected_kind: CollectionKind) -> bool:
         return (
             MIN_COLLECTION_EVIDENCE_VERSION <= self.harness_version <= HARNESS_VERSION
-            and (expected_kind is None or self.completion.kind == expected_kind)
+            and self.completion.kind == expected_kind
             and self.completion.answer_sha256 == _answer_digest(answer)
             and (isinstance(self.completion, CompletedTurn) or self.completion.is_error is False)
         )
@@ -322,16 +332,15 @@ class PanelReply(SpanRecord):
         except ValidationError:
             return None
 
-    def verifies_collection(self, expected_kind: CollectionKind | None = None) -> bool:
+    def verifies_collection(self, expected_kind: CollectionKind) -> bool:
         return (
             self.raw_reply is not None
             and self.collection is not None
             and self.collection.verifies(self.raw_reply, expected_kind)
         )
 
-    @property
-    def completion(self) -> bool | None:
-        if self.error != "unverified" and self.verifies_collection():
+    def completion(self, expected_kind: CollectionKind) -> bool | None:
+        if self.error != "unverified" and self.verifies_collection(expected_kind):
             return self.succeeded
         return False if self.error == "runner_failed" else None
 
@@ -477,6 +486,7 @@ def collect_panel(
     relocate: bool = False,
     policy_sha256: str | None = None,
 ) -> Iterator[PanelDocument]:
+    collection_kinds = runner_collection_kinds(runners)
     if "{tagging_policy}" in template:
         raise ValueError("Render the tagging policy before collecting the panel")
     if len(runners) != 2 or template.count("{document_json}") != 1:
@@ -546,8 +556,15 @@ def collect_panel(
             if relocate and not path.exists():
                 raise ValueError(f"no stored panel checkpoint for {document.document_id}")
             replies = {}
+            saved_replies = {}
             if path.exists():
-                checkpoint = PanelDocument.model_validate_json(path.read_bytes())
+                saved = json.loads(path.read_bytes())
+                saved_replies = saved["replies"]
+                # Parsed tags are derived data, including when they no longer match the schema.
+                checkpoint = PanelDocument.model_validate({
+                    **saved,
+                    "replies": {source: {**reply, "tags": []} for source, reply in saved_replies.items()},
+                })
                 if checkpoint.fingerprint != fingerprint and inline_sources:
                     # Retry and relocate with the exact table the checkpoint attests to.
                     for lookup in legacy_candidate_lookups:
@@ -569,7 +586,7 @@ def collect_panel(
             candidate_iris = frozenset(row.card.iri for row in candidates)
             locator = _SpanLocator(document.text)
             for source, run in sorted(runners.items()):
-                expected_kind = getattr(run, "collection_kind", None)
+                expected_kind = collection_kinds[source]
                 previous = replies.get(source)
                 parse = partial(
                     parse_panel_reply,
@@ -588,23 +605,15 @@ def collect_panel(
                     and (relocate or previous.verifies_collection(expected_kind))
                 ):
                     placement_changed = previous.placement_version != PLACEMENT_VERSION
+                    result = parse(RunnerReply(previous.raw_reply))
+                    collection = previous.collection
+                    # Retry failures already recorded by the old run. A newly
+                    # rejected placement is reported as such on this pass.
                     if (
-                        relocate
-                        or placement_changed
-                        or previous.reply_version != REPLY_VERSION
-                        or previous.harness_version != HARNESS_VERSION
+                        not relocate and not result.succeeded
+                        and (not placement_changed or previous.error is not None)
                     ):
-                        result = parse(RunnerReply(previous.raw_reply))
-                        collection = previous.collection
-                        # Retry failures already recorded by the old run. A newly
-                        # rejected placement is reported as such on this pass.
-                        if (
-                            not relocate and not result.succeeded
-                            and (not placement_changed or not previous.succeeded)
-                        ):
-                            result = None
-                    elif previous.succeeded:
-                        continue
+                        result = None
                 if result is None:
                     try:
                         reply = None if relocate else run(
@@ -647,10 +656,14 @@ def collect_panel(
                         result.dropped_boundary,
                     )
                 replies[source] = result
-                row = PanelDocument(
-                    fingerprint=fingerprint, document_id=document.document_id, replies=replies
-                )
-                _atomic_write(path, row.model_dump(mode="json"))
+                serialized = result.model_dump(mode="json")
+                if serialized != saved_replies.get(source):
+                    saved_replies[source] = serialized
+                    _atomic_write(path, {
+                        "fingerprint": fingerprint,
+                        "document_id": document.document_id,
+                        "replies": saved_replies,
+                    })
             # Keep the document lock through consumer publication so a partial revision
             # cannot overwrite a completed job from a concurrent resume.
             yield PanelDocument(

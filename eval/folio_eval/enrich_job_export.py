@@ -25,6 +25,11 @@ ENRICH_REVISION = "73c9e106bc7b81bd88f73336633a3d45f6e9540d"
 REVIEW_SOURCE_KEY = "review_source"
 # Stable fixture timestamps let resumed runs reproduce their job bytes exactly.
 EXPORT_TIMESTAMP = "2026-12-17T00:00:00Z"
+_LINEAGE_LABELS = {
+    "panel_tag": ("llm_concept", "identified"),
+    "panel_merge": ("reconciliation", "merged"),
+    "verdict_check": ("branch_judge", "identified"),
+}
 
 
 def _id(key: object) -> str:
@@ -60,7 +65,10 @@ def _review_source_fields(metadata: Mapping[str, Any]) -> dict[str, object]:
         "placement_version": metadata["placement_version"],
         "document_id": metadata["document_id"],
         "reply_completion": metadata.get("reply_completion", {}),
-        **({"policy_sha256": metadata["policy_sha256"]} if "policy_sha256" in metadata else {}),
+        **{
+            key: metadata[key] for key in ("prompt_template", "policy_sha256", "policy_status")
+            if key in metadata
+        },
     }
 
 
@@ -167,6 +175,7 @@ def enrich_job(
     annotations: list[dict[str, object]] = []
     properties: list[dict[str, object]] = []
     individuals: list[dict[str, object]] = []
+    producer_lineage = {}
     ordered = sorted(tags, key=lambda tag: tag.key)
     cards = cache(lookup)
     offsets = utf16_offsets(document.text)
@@ -201,7 +210,7 @@ def enrich_job(
         text = tag.quoted_text(document)
         priority = PRIORITY[tag.review_priority or "single_source"]
         reason = (review_reasons or {}).get(tag.key)
-        lineage = [
+        producer_steps = [
             {
                 "stage": step.stage,
                 "action": "tagged",
@@ -212,7 +221,7 @@ def enrich_job(
             for step in tag.lineage
         ]
         if reason:
-            lineage.append(
+            producer_steps.append(
                 {
                     "stage": "verdict_check",
                     "action": "questioned",
@@ -221,6 +230,12 @@ def enrich_job(
                     "confidence": None,
                 }
             )
+        if producer_steps:
+            producer_lineage[enrich_tag_id(review_set, tag.key)] = producer_steps
+        lineage = []
+        for step in producer_steps:
+            stage, action = _LINEAGE_LABELS.get(str(step["stage"]), ("llm_concept", "identified"))
+            lineage.append({**step, "stage": stage, "action": action})
         row: dict[str, object] = {
             "id": enrich_tag_id(review_set, tag.key),
             "span": {"start": offsets[tag.start], "end": offsets[tag.end], "text": text},
@@ -232,12 +247,9 @@ def enrich_job(
             if rejected.concept != tag.concept:
                 alternatives.setdefault(rejected.concept, []).append(rejected)
 
+        primary_reasons = [step.reason for step in tag.lineage if step.stage == "panel_tag" and step.reason]
         if reason:
-            row["review_reason"] = reason
-        primary_reasons = dict.fromkeys(
-            step.reason for step in tag.lineage if step.stage == "panel_tag" and step.reason
-        )
-        primary = _provenance(tag.confidence, tag.sources, " / ".join(primary_reasons) or reason)
+            primary_reasons.append(reason)
         backups = {}
         for index, (iri, candidates) in enumerate(alternatives.items()):
             reasons = [candidate.reason for candidate in candidates]
@@ -249,6 +261,18 @@ def enrich_job(
                 sorted({name for candidate in candidates for name in candidate.sources}),
                 " / ".join(dict.fromkeys(reasons)),
             )
+
+        primary_sources = tag.sources
+        if tag.layer == "individual" and None in backups:
+            # The app swaps a literal null for “No class”. Its nearest rendered
+            # evidence field is the primary link's reason in the review queue.
+            for candidate in alternatives[None]:
+                names = f" ({', '.join(candidate.sources)})" if candidate.sources else ""
+                primary_reasons.append(f"No class{names} — {candidate.reason}")
+            primary_sources = tuple(dict.fromkeys((*primary_sources, *backups[None]["sources"])))
+        primary = _provenance(
+            tag.confidence, primary_sources, " / ".join(dict.fromkeys(primary_reasons)) or None,
+        )
 
         if tag.layer == "individual":
             link = class_link(tag, tag.concept, primary)
@@ -340,6 +364,8 @@ def enrich_job(
     }
     for row in (*annotations, *properties, *individuals):
         row["id"] = ids[str(row["id"])]
+    if producer_lineage:
+        metadata["producer_lineage"] = {ids[tag_id]: steps for tag_id, steps in producer_lineage.items()}
     for individual in job["result"]["individuals"]:
         for link in (*individual["class_links"], *individual["alternates"]):
             if link is not None and link["annotation_id"] is not None:
