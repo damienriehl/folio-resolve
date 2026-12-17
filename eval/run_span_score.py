@@ -20,6 +20,12 @@ def main() -> None:
     parser.add_argument("--predictions", type=Path, required=True, help="SpanAnnotation JSON array")
     parser.add_argument("--gold", type=Path, help="SpanAnnotation JSON array")
     parser.add_argument(
+        "--gold-mode",
+        choices=("manual", "review"),
+        default="manual",
+        help="Use review for imported folio-enrich rows to score only confirmed and swapped tags",
+    )
+    parser.add_argument(
         "--passage-gold", type=Path, help="JSON object of document IDs to concept sets"
     )
     parser.add_argument("--ontology", type=Path, default=folio_cache_file())
@@ -43,6 +49,7 @@ def main() -> None:
             documents,
             neighbors=lambda concept: immediate_neighbors(graph, concept),
             has_definition=lambda concept: has_definition(graph, concept),
+            gold_mode=args.gold_mode,
         )
         result.update(strict=report.strict.to_json(), lenient=report.lenient.to_json())
     if args.passage_gold:

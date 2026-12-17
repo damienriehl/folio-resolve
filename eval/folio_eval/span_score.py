@@ -6,8 +6,11 @@ from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterable, Mapping, Set
 from dataclasses import asdict, dataclass
 from functools import cache
+from typing import Literal
 
 from .span_schema import LAYERS, Layer, SpanAnnotation, SpanDocument, SpanKey
+
+GoldMode = Literal["manual", "review"]
 
 
 @dataclass(frozen=True)
@@ -66,44 +69,70 @@ def _lenient_matches(
         groups[key[0], key[3]].append(key)
 
     related = cache(neighbors)
-    adjacency: dict[SpanKey, list[SpanKey]] = {}
+    adjacency: dict[tuple[str, Layer], dict[SpanKey, list[SpanKey]]] = defaultdict(dict)
     for key in sorted(predicted):
         document, start, end, layer, concept = key
-        candidates = [
+        adjacency[document, layer][key] = [
             target
             for target in groups[document, layer]
             if start < target[2]
             and target[1] < end
             and (concept == target[4] or concept in related(target[4]))
         ]
-        adjacency[key] = sorted(candidates, key=lambda target: (target != key, target))
 
-    gold_to_pred = {key: key for key in sorted(predicted & gold)}
-    pred_to_gold = gold_to_pred.copy()
-    for start_key in sorted(predicted - gold):
-        visited: dict[SpanKey, SpanKey] = {}
-        queue = deque([start_key])
+    return {
+        prediction: target
+        for group in adjacency.values()
+        for prediction, target in _minimum_cost_matching(group).items()
+    }
+
+
+def _minimum_cost_matching(adjacency: Mapping[SpanKey, list[SpanKey]]) -> dict[SpanKey, SpanKey]:
+    # Exact pairs are disjoint and have cost zero, so they form a minimum-cost
+    # starting matching. Each shortest alternating path adds one pair at minimum
+    # cost. Non-exact edges cost one; undoing one refunds that cost.
+    pred_to_gold = {key: key for key, targets in adjacency.items() if key in targets}
+    gold_to_pred = pred_to_gold.copy()
+    while True:
+        queue = deque(key for key in adjacency if key not in pred_to_gold)
+        waiting = set(queue)
+        pred_cost = dict.fromkeys(queue, 0)
+        gold_cost: dict[SpanKey, int] = {}
+        predecessor: dict[SpanKey, SpanKey] = {}
         while queue:
             key = queue.popleft()
+            waiting.remove(key)
             for target in adjacency[key]:
-                if target in visited:
+                previous = gold_to_pred.get(target)
+                if previous == key:
                     continue
-                visited[target] = key
-                if target in gold_to_pred:
-                    queue.append(gold_to_pred[target])
+                cost = pred_cost[key] + (key != target)
+                if target in gold_cost and gold_cost[target] <= cost:
                     continue
-                # Flip the alternating path from the free gold key back to the
-                # free predicted key, preserving every previously matched row.
-                free: SpanKey | None = target
-                while free is not None:
-                    prev = visited[free]
-                    gold_to_pred[free] = prev
-                    previous_gold = pred_to_gold.get(prev)
-                    pred_to_gold[prev] = free
-                    free = previous_gold
-                queue.clear()
-                break
-    return pred_to_gold
+                gold_cost[target] = cost
+                predecessor[target] = key
+                if previous is None:
+                    continue
+                reverse_cost = cost - (previous != target)
+                if previous not in pred_cost or reverse_cost < pred_cost[previous]:
+                    pred_cost[previous] = reverse_cost
+                    if previous not in waiting:
+                        queue.append(previous)
+                        waiting.add(previous)
+
+        end = min(
+            ((cost, target) for target, cost in gold_cost.items() if target not in gold_to_pred),
+            default=None,
+        )
+        if end is None:
+            return pred_to_gold
+        free: SpanKey | None = end[1]
+        while free is not None:
+            previous = predecessor[free]
+            gold_to_pred[free] = previous
+            previous_gold = pred_to_gold.get(previous)
+            pred_to_gold[previous] = free
+            free = previous_gold
 
 
 def _table(
@@ -144,6 +173,7 @@ def score_spans(
     *,
     neighbors: Callable[[str], Set[str]],
     has_definition: Callable[[str], bool],
+    gold_mode: GoldMode = "manual",
 ) -> SpanScores:
     """Matched rows use the gold definition split. Unmatched predictions use their own."""
     by_id: dict[str, SpanDocument] = {}
@@ -152,19 +182,22 @@ def score_spans(
             raise ValueError(f"duplicate document: {document.document_id}")
         by_id[document.document_id] = document
 
-    def keys(annotations: Iterable[SpanAnnotation], *, reviewed: bool = False) -> set[SpanKey]:
+    def keys(annotations: Iterable[SpanAnnotation], *, is_gold: bool = False) -> set[SpanKey]:
         result: set[SpanKey] = set()
         for tag in annotations:
             if tag.document_id not in by_id:
                 raise ValueError(f"unknown document: {tag.document_id}")
             tag.quoted_text(by_id[tag.document_id])
-            if reviewed and tag.reviewer_verdict == "rejected":
+            if is_gold and (
+                tag.reviewer_verdict == "rejected"
+                or (gold_mode == "review" and tag.reviewer_verdict not in {"confirmed", "swapped"})
+            ):
                 continue
-            concept = (tag.final_concept or tag.concept) if reviewed else tag.concept
+            concept = (tag.final_concept or tag.concept) if is_gold else tag.concept
             result.add((tag.document_id, tag.start, tag.end, tag.layer, concept))
         return result
 
-    pred_keys, gold_keys = keys(predicted), keys(gold, reviewed=True)
+    pred_keys, gold_keys = keys(predicted), keys(gold, is_gold=True)
     strict = {key: key for key in pred_keys & gold_keys}
     lenient = _lenient_matches(pred_keys, gold_keys, neighbors)
     types = {key: doc.document_type for key, doc in by_id.items()}

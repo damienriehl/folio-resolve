@@ -133,3 +133,40 @@ def test_span_schema_rejects_invalid_offsets_and_confidence():
         SpanAnnotation.model_validate({**tag().model_dump(), "confidence": 1.1})
     with pytest.raises(ValueError, match="out of bounds"):
         score([tag(end=22)], [])
+
+
+def test_maximum_matching_keeps_exact_pair_and_undefined_concept():
+    predicted = [tag("C", 1, 3), tag("A", 1, 4), tag("A", 3, 4)]
+    gold = [tag("A", 1, 2), tag("A", 1, 4), tag("B", 1, 4), tag("C", 1, 4)]
+    chain = {"A": {"B"}, "B": {"A", "C"}, "C": {"B"}}
+    report = score_spans(
+        predicted, gold, [DOC], neighbors=chain.__getitem__, has_definition=lambda c: c != "C"
+    )
+    assert report.lenient.overall == Counts(tp=3, fn=1)
+    assert report.lenient.by_definition["no_definition"] == Counts(tp=1)
+
+
+def test_exact_pair_yields_when_breaking_it_increases_cardinality():
+    predicted = [tag("A", 1, 4), tag("B", 3, 4)]
+    gold = [tag("A", 1, 4), tag("A", 1, 2)]
+    report = score_spans(
+        predicted, gold, [DOC], neighbors=lambda _: {"B"}, has_definition=lambda _: True
+    )
+    assert report.strict.overall == Counts(tp=1, fp=1, fn=1)
+    assert report.lenient.overall == Counts(tp=2)
+
+
+def test_review_export_gold_excludes_untouched_and_rejected_rows():
+    untouched = tag("panel")
+    confirmed = tag("confirmed", 0, 3).model_copy(update={"reviewer_verdict": "confirmed"})
+    swapped = SpanAnnotation.model_validate(
+        {**tag("old", 4, 8).model_dump(), "reviewer_verdict": "swapped", "final_concept": "new"}
+    )
+    rejected = tag("rejected", 9, 13).model_copy(update={"reviewer_verdict": "rejected"})
+    kwargs = {"neighbors": lambda _: set(), "has_definition": lambda _: True}
+    guesses = [untouched, confirmed, tag("new", 4, 8), rejected]
+    adjudicated = score_spans(
+        guesses, [untouched, confirmed, swapped, rejected], [DOC], gold_mode="review", **kwargs
+    )
+    assert adjudicated.strict.overall == Counts(tp=2, fp=2)
+    assert score_spans([untouched], [untouched], [DOC], **kwargs).strict.overall == Counts(tp=1)
