@@ -127,8 +127,11 @@ def test_definition_conflict_preserves_reason_in_the_review_job(tmp_path):
     assert "Definition: A legal claim." in runner.prompts[0]
     (path,) = (tmp_path / "jobs").glob("*.json")
     (row,) = json.loads(path.read_text())["cache"]["job"]["result"]["annotations"]
+    assert [concept["folio_iri"] for concept in row["concepts"]] == ["claim"]
+    assert row["review_reason"] == "The sentence describes a pending request."
     assert any(
-        "pending request" in candidate.get("reason", "") for candidate in row["concepts"][1:]
+        step["action"] == "questioned" and "pending request" in step["reasoning"]
+        for step in row["lineage"]
     )
 
 
@@ -186,3 +189,57 @@ def test_native_review_export_recovers_original_votes_and_ignores_rejected_final
     export["tags"][0]["span"]["text"] = "Changed"
     with pytest.raises(ValueError, match="does not match original panel tag"):
         review_export_annotations(export, tmp_path, {DOC.document_id: DOC}, HASH)
+
+
+def test_casefold_collision_cannot_be_reported_as_one_phrase(tmp_path):
+    doc = DOC.model_copy(update={"text": "Maße. Masse."})
+    first = tag(start=0, end=4)
+    second = tag(concept="petition", start=6, end=11)
+    runner = FakeRunner(
+        [{"kind": "inconsistent_phrase", "ids": ["v1", "v2"], "reason": "Same folded phrase."}]
+    )
+    assert check_verdicts([doc], [first, second], runner, cwd=tmp_path, lookup=card) == ()
+
+
+def test_astral_before_span_round_trips_through_review_offsets(tmp_path):
+    from folio_eval.enrich_job_export import enrich_job
+    from folio_eval.verdict_check import review_export_annotations
+
+    doc = DOC.model_copy(update={"text": "🙂 Claim"})
+    original = tag(start=2, end=7)
+    job = enrich_job(doc, [original], card, ontology_sha256=HASH, is_class=lambda _: True)
+    native = job["cache"]["job"]
+    job_id = native["id"]
+    (tmp_path / f"{job_id}.json").write_text(json.dumps(job))
+    (row,) = native["result"]["annotations"]
+    span = {"start": 3, "end": 8, "text": "Claim"}
+    assert row["span"] == span
+    # JavaScript String.slice indexes UTF-16 code units.
+    assert (
+        doc.text.encode("utf-16-le")[2 * row["span"]["start"] : 2 * row["span"]["end"]].decode(
+            "utf-16-le"
+        )
+        == "Claim"
+    )
+    export = {
+        "job_id": job_id,
+        "document_id": doc.document_id,
+        "tags": [
+            {
+                "job_id": job_id,
+                "document_id": doc.document_id,
+                "tag_id": row["id"],
+                "span": span,
+                "layer": "class",
+                "final_concept_iri": "claim",
+                "reviewer_verdict": "confirmed",
+            }
+        ],
+    }
+    (returned,) = review_export_annotations(export, tmp_path, {doc.document_id: doc}, HASH)
+    assert returned.key == original.key
+    assert returned.final_concept == "claim"
+    assert returned.quoted_text(doc) == "Claim"
+    span["start"] = 1  # Inside the astral character.
+    with pytest.raises(ValueError):
+        review_export_annotations(export, tmp_path, {doc.document_id: doc}, HASH)

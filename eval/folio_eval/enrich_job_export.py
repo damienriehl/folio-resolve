@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Iterable, Mapping
 from functools import cache
+from itertools import accumulate
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
@@ -23,6 +24,11 @@ def _id(key: object) -> str:
 
 def enrich_tag_id(review_set: str, key: SpanKey) -> str:
     return _id((review_set, key))
+
+
+def utf16_offsets(text: str) -> tuple[int, ...]:
+    """Map each code-point boundary to its JavaScript string offset."""
+    return tuple(accumulate((1 + (ord(char) > 0xFFFF) for char in text), initial=0))
 
 
 def _card_fields(card: ConceptCard) -> dict[str, object]:
@@ -55,6 +61,7 @@ def enrich_job(
     individuals: list[dict[str, object]] = []
     ordered = sorted(tags, key=lambda tag: tag.key)
     cards = cache(lookup)
+    offsets = utf16_offsets(document.text)
     classes: dict[str, list[SpanAnnotation]] = {}
     annotation_ids: dict[SpanKey, str] = {}
     for tag in ordered:
@@ -90,7 +97,7 @@ def enrich_job(
             )
         row: dict[str, object] = {
             "id": enrich_tag_id(review_set, tag.key),
-            "span": {"start": tag.start, "end": tag.end, "text": text},
+            "span": {"start": offsets[tag.start], "end": offsets[tag.end], "text": text},
             "lineage": lineage,
             "review_priority": priority,
         }
@@ -102,10 +109,10 @@ def enrich_job(
                 )
 
         if reason:
-            # Reconsidering the current concept is a valid action even when the
-            # checker has no different concept to propose.
-            first = next(iter(alternatives), tag.concept)
-            alternatives.setdefault(first, []).insert(0, (reason, ()))
+            row["review_reason"] = reason
+            if alternatives:
+                # Preserve near-miss text in views that show it with the first backup.
+                next(iter(alternatives.values())).insert(0, (reason, ()))
         backups = [
             {
                 **_card_fields(cards(iri)),
@@ -205,6 +212,7 @@ def enrich_job(
                         "document_type": document.document_type,
                         "ontology_sha256": ontology_sha256,
                         "enrich_revision": ENRICH_REVISION,
+                        "span_offset_unit": "utf16",
                         "span_annotations": [tag.model_dump(mode="json") for tag in ordered],
                     },
                 },

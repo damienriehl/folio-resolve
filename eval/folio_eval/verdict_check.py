@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -15,7 +16,7 @@ from uuid import UUID
 from pydantic import BaseModel, TypeAdapter
 
 from .concept_card import ConceptCard
-from .enrich_job_export import enrich_job, enrich_tag_id
+from .enrich_job_export import enrich_job, enrich_tag_id, utf16_offsets
 from .span_schema import (
     Layer,
     Nonempty,
@@ -89,18 +90,26 @@ def review_export_annotations(
         enrich_tag_id(job["review_set"], tag.key): tag
         for tag in TypeAdapter(list[SpanAnnotation]).validate_python(metadata["span_annotations"])
     }
+    offsets = (
+        {offset: index for index, offset in enumerate(utf16_offsets(document.text))}
+        if metadata.get("span_offset_unit") == "utf16"
+        else None  # Jobs exported before the UTF-16 boundary used code points.
+    )
     verdicts = []
     seen = set()
     for row in export.tags:
         tag_id = str(row.tag_id)
         original = originals.get(tag_id)
+        start, end = row.span.start, row.span.end
+        if offsets is not None:
+            start, end = offsets.get(start, -1), offsets.get(end, -1)
         if (
             original is None
             or tag_id in seen
             or row.job_id != export.job_id
             or row.document_id != export.document_id
             or row.layer != original.layer
-            or (row.span.start, row.span.end) != (original.start, original.end)
+            or (start, end) != (original.start, original.end)
             or row.span.text != original.quoted_text(document)
         ):
             raise ValueError(f"review export does not match original panel tag {tag_id}")
@@ -156,7 +165,8 @@ def _context(document: SpanDocument, tag: SpanAnnotation) -> str:
 
 
 def _same_phrase_key(document: SpanDocument, tag: SpanAnnotation) -> tuple[str, str]:
-    return " ".join(tag.quoted_text(document).casefold().split()), tag.layer
+    phrase = unicodedata.normalize("NFC", tag.quoted_text(document).lower())
+    return " ".join(phrase.split()), tag.layer
 
 
 def check_verdicts(
