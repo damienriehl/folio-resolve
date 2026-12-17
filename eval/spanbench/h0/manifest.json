@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "pending_real": [
+    "contract",
+    "complaint",
+    "answer_with_affirmative_defenses",
+    "motion",
+    "brief",
+    "judicial_opinion"
+  ],
+  "pending_real_note": "The orchestrator will add 300–500-word excerpts from attributed public filings and remove each type from pending_real once its source is confirmed. Benchmark passages preserve the original text and word count.",
+  "documents": [
+    {
+      "document_id": "benchmark-commercial-agreement-delaware-001",
+      "document_type": "contract",
+      "kind": "benchmark",
+      "path": "documents/benchmark-commercial-agreement-delaware-001.txt",
+      "sha256": "23b4d94dd43ab75ce8946ae09aa71d45e149c9b33c471fefe9ffa6f7485a840b",
+      "source": {
+        "corpus": "eval/synthetic/corpus_v1.jsonl",
+        "item_id": "commercial-agreement-delaware-001"
+      }
+    },
+    {
+      "document_id": "benchmark-corporate-board-materials-california-002",
+      "document_type": "corporate_board_materials",
+      "kind": "benchmark",
+      "path": "documents/benchmark-corporate-board-materials-california-002.txt",
+      "sha256": "c1c23d4d47fd7915dc377cf726b4d116f5095beaf0e4453c4003e6eb6625e667",
+      "source": {
+        "corpus": "eval/synthetic/corpus_v1.jsonl",
+        "item_id": "corporate-board-materials-california-002"
+      }
+    },
+    {
+      "document_id": "benchmark-litigation-brief-california-002",
+      "document_type": "brief",
+      "kind": "benchmark",
+      "path": "documents/benchmark-litigation-brief-california-002.txt",
+      "sha256": "21e74e309d4060dc0b1fd9465091047a86e15c8fd31ec71237f5cb569c416fce",
+      "source": {
+        "corpus": "eval/synthetic/corpus_v1.jsonl",
+        "item_id": "litigation-brief-california-002"
+      }
+    },
+    {
+      "document_id": "benchmark-regulatory-submission-european-union-002",
+      "document_type": "regulatory_submission",
+      "kind": "benchmark",
+      "path": "documents/benchmark-regulatory-submission-european-union-002.txt",
+      "sha256": "478e05f7ce735983b1b8f541104ba5fb98c29dd0d4a0ec01e33463f4ec412c3e",
+      "source": {
+        "corpus": "eval/synthetic/corpus_v1.jsonl",
+        "item_id": "regulatory-submission-european-union-002"
+      }
+    },
+    {
+      "document_id": "modeled-timekeeping-transactional",
+      "document_type": "timekeeping_transactional",
+      "kind": "modeled",
+      "path": "documents/modeled-timekeeping-transactional.txt",
+      "sha256": "deee95299436e8db71846f49d26e2918c07b7f67a1dea51fac25b9451c9e4350"
+    },
+    {
+      "document_id": "modeled-timekeeping-litigation",
+      "document_type": "timekeeping_litigation",
+      "kind": "modeled",
+      "path": "documents/modeled-timekeeping-litigation.txt",
+      "sha256": "8e4c8a72a9e6a7b2e631c9807571aa34ef061fa1f33eed550d888b83735c5f62"
+    },
+    {
+      "document_id": "modeled-timekeeping-regulatory",
+      "document_type": "timekeeping_regulatory",
+      "kind": "modeled",
+      "path": "documents/modeled-timekeeping-regulatory.txt",
+      "sha256": "8ba628513233efedbaa17c9e86f2f86b2f6276ef38afa18a3ee65a363965215d"
+    },
+    {
+      "document_id": "modeled-timekeeping-advisory",
+      "document_type": "timekeeping_advisory",
+      "kind": "modeled",
+      "path": "documents/modeled-timekeeping-advisory.txt",
+      "sha256": "590ac9190456facbb898ac17f8eb87daa184d73e1a67853eb04998b43a163041"
+    }
+  ]
+}
