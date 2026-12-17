@@ -42,7 +42,10 @@ Regenerating the audit packet: always pass `--clusters eval/data/reports/cluster
   `document_id` (a string), and `reply_completion` (an object keyed by every
   configured panel source). A source value of `true` means success, including
   zero tags, `false` means failure, and `null` means the reply is missing. The
-  completion map matches `cache.job.result.metadata.reply_completion`. The
+  completion map matches `cache.job.result.metadata.reply_completion`. A reply
+  that reports an error fails even when it contains tags. Its tags stay in the
+  checkpoint for diagnosis. Only a successful retry contributes that source's
+  tags to the merge, agreement, and review jobs. The
   digest is computed from `cache.job` with `id` and the marker's `sha256`
   omitted, using UTF-8 and Python's `json.dumps(body, sort_keys=True)`. The
   exporter pin `0b87d1a2af8be0920c85e6d3f5afae53fa4d0dbb` declares `Job.result`
@@ -56,15 +59,37 @@ Regenerating the audit packet: always pass `--clusters eval/data/reports/cluster
   Include it when `tags` is empty and preserve the original digest.
 - **Review importer.** Supply the original exported job file through
   `--panel-jobs`. The importer validates the job ID, document, text, ontology,
-  placement version, marker, and all review rows against that original. If the
-  export includes `job_content`, it must match the saved marker exactly. When
+  placement version, marker, and review row identities and spans against that
+  original. If the export includes `job_content`, it must match the saved marker exactly. When
   an older app build omits the key, the importer uses the saved marker and
   performs the same job and row checks. A present null or mismatched marker is
-  refused. Historical jobs can still bind using the legacy `cache.job_content`
-  or a matching legacy export echo. The importer and both downstream commands
-  refuse gold coverage if any recorded source failed or is missing, identifying
-  the document and affected sources. An empty snapshot from a successful panel
-  job counts as coverage.
+  refused. The importer, scorer, and verdict-check require the saved
+  `review_source` marker to record `true` in `reply_completion` for every
+  configured source. A legacy cache marker or export echo cannot supply that proof. Rebuild
+  jobs without completion proof from saved replies with `--relocate` and
+  re-export the review. For failed or missing replies, the error identifies the
+  document and affected sources. An empty snapshot from a successful panel job
+  counts as coverage.
+- **Original candidates.** Review export rows must provide
+  `original_record.primary` and `original_record.backups` so the importer can
+  match the original candidates. The newer folio-enrich export route supplies
+  both fields for all three layers. With an older export missing either field
+  on property or individual rows, pass `--layers class` to scoring or
+  verdict-check to import just the class layer. Other layer selections require
+  originals on every row, and a refusal names the missing fields.
+- **Review scoring.** Every disagreement and single-source tag on a document
+  within the selected layers needs a confirmed, swapped, or rejected verdict
+  before scoring. The report lists excluded unresolved documents with their
+  unresolved tag counts. This keeps their predictions out of score
+  denominators. Confirmed and swapped tags supply `human_reviewed` gold, and
+  untouched agreed tags supply `panel_agreed` gold. A rejection resolves the
+  tag and contributes no positive gold. Strict and lenient scores use both
+  sources together and report each source separately against the same
+  prediction cohort. `--require-human-reviewed` excludes `panel_agreed` gold.
+  `review_coverage` reports documents scored, excluded for missing snapshots
+  when `--allow-unreviewed` is used, and excluded for unresolved tags. An
+  explicitly supplied passage benchmark uses the same document cohort and
+  retains its own gold.
 
 ## Content-free campaign readiness
 

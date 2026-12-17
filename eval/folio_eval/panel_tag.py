@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 CHECKPOINT_VERSION = 2
 PLACEMENT_VERSION = 1
+REPLY_VERSION = 1
 ENV = "/usr/bin/env"
 ConceptExists = Callable[[str, Layer], bool]
 NarrativeSources = Mapping[str, Sequence[tuple[int, int]]]
@@ -263,6 +264,7 @@ class PanelReply(SpanRecord):
     error: str | None = None
     raw_reply: str | None = None
     placement_version: int | None = None
+    reply_version: int | None = None
     tags_returned: int = 0
     dropped_unlocatable: int = 0
     dropped_ambiguous: int = 0
@@ -310,11 +312,8 @@ def parse_panel_reply(
         parsed = _Proposal.model_validate_json(reply.events)
     except ValidationError:
         return PanelReply(
-            error="invalid_response", raw_reply=reply.events, placement_version=PLACEMENT_VERSION
-        )
-    if not parsed.tags and "error" in parsed.model_fields_set:
-        return PanelReply(
-            error="reported_error", raw_reply=reply.events, placement_version=PLACEMENT_VERSION
+            error="invalid_response", raw_reply=reply.events, placement_version=PLACEMENT_VERSION,
+            reply_version=REPLY_VERSION,
         )
     locator = _locator if _locator is not None else _SpanLocator(document.text)
     tags: list[SpanAnnotation] = []
@@ -368,12 +367,18 @@ def parse_panel_reply(
                 lineage=(LineageStep(stage="panel_tag", source=source, reason=proposed.reason),),
             )
         )
+    error = None
+    if "error" in parsed.model_fields_set:
+        error = "reported_error"
+    elif parsed.tags and not tags:
+        error = "no_usable_tags"
     return PanelReply(
         tags=tuple(tags),
         unknown_concepts=unknown + unknown_candidates,
-        error="no_usable_tags" if parsed.tags and not tags else None,
+        error=error,
         raw_reply=reply.events,
         placement_version=PLACEMENT_VERSION,
+        reply_version=REPLY_VERSION,
         tags_returned=len(parsed.tags),
         dropped_unlocatable=location_failures["unlocatable"],
         dropped_ambiguous=location_failures["ambiguous"],
@@ -505,11 +510,15 @@ def collect_panel(
                 )
                 result = None
                 if previous is not None and previous.raw_reply is not None:
-                    if relocate or previous.placement_version != PLACEMENT_VERSION:
+                    placement_changed = previous.placement_version != PLACEMENT_VERSION
+                    if relocate or placement_changed or previous.reply_version != REPLY_VERSION:
                         result = parse(RunnerReply(previous.raw_reply))
                         # Retry failures already recorded by the old run. A newly
                         # rejected placement is reported as such on this pass.
-                        if not relocate and not previous.succeeded and not result.succeeded:
+                        if (
+                            not relocate and not result.succeeded
+                            and (not placement_changed or not previous.succeeded)
+                        ):
                             result = None
                     elif previous.succeeded:
                         continue
@@ -523,6 +532,7 @@ def collect_panel(
                     result = parse(reply) if reply is not None else PanelReply(
                         error="missing_reply" if relocate else "runner_failed",
                         placement_version=PLACEMENT_VERSION,
+                        reply_version=REPLY_VERSION,
                     )
                 if result.error:
                     LOGGER.warning(

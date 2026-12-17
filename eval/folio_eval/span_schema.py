@@ -72,6 +72,10 @@ class SpanAnnotation(SpanRecord):
     def key(self) -> SpanKey:
         return (self.document_id, self.start, self.end, self.layer, self.concept)
 
+    @property
+    def panel_agreed(self) -> bool:
+        return len(set(self.sources)) >= 2
+
     def quoted_text(self, document: SpanDocument) -> str:
         if self.document_id != document.document_id:
             raise ValueError("span belongs to a different document")

@@ -6,7 +6,7 @@ import json
 import re
 import unicodedata
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -28,6 +28,7 @@ from .enrich_job_export import (
     utf16_offsets,
 )
 from .span_schema import (
+    LAYERS,
     Layer,
     Nonempty,
     RejectedCandidate,
@@ -77,6 +78,11 @@ class _OriginalRecord(BaseModel):
     backups: tuple[_CandidateIdentity, ...]
 
 
+class _ExportOriginalRecord(BaseModel):
+    primary: _CandidateIdentity | None = None
+    backups: tuple[_CandidateIdentity, ...] | None = None
+
+
 class _ExportTag(BaseModel):
     job_id: UUID
     document_id: Nonempty
@@ -86,7 +92,7 @@ class _ExportTag(BaseModel):
     final_concept_iri: str | None
     final_concept_label: str | None = None
     reviewer_verdict: VerdictAction
-    original_record: _OriginalRecord
+    original_record: _ExportOriginalRecord | None = None
 
 
 class _ReviewExport(BaseModel):
@@ -127,9 +133,8 @@ def _original_record(layer: Layer, tag: Mapping[str, Any]) -> _OriginalRecord:
 
 
 def _effective_verdict(
-    row: _ExportTag, expected: _OriginalRecord,
+    row: _ExportTag, supplied: _OriginalRecord, expected: _OriginalRecord,
 ) -> tuple[VerdictAction, str | None]:
-    supplied = row.original_record
     if supplied.primary != expected.primary or Counter(supplied.backups) != Counter(expected.backups):
         raise ValueError(f"original_record does not match original panel tag {row.tag_id}")
 
@@ -145,13 +150,27 @@ def _effective_verdict(
     return ("confirmed" if final == expected.primary.folio_iri else "swapped"), final
 
 
-def _require_reviewable_job(export: _ReviewExport, cache: Mapping[str, Any]) -> None:
+def _require_reviewable_job(export: _ReviewExport, job: Mapping[str, Any]) -> set[str]:
+    """Require proof of a successful reply from both configured panel sources."""
     job_id = str(export.job_id)
-    job = cache["job"]
     metadata = job["result"]["metadata"]
+    marker = metadata.get(REVIEW_SOURCE_KEY)
+    rebuild = "Rebuild the job from saved replies with --relocate and re-export the review."
+    if not isinstance(marker, dict) or not isinstance(marker.get("reply_completion"), dict):
+        raise ValueError(
+            f"incomplete panel job for {export.document_id} ({job_id}): "
+            "missing job content marker with reply_completion. "
+            f"{rebuild}"
+        )
     completion = TypeAdapter(dict[Nonempty, bool | None]).validate_python(
-        metadata.get("reply_completion", {}), strict=True,
+        marker["reply_completion"], strict=True,
     )
+    if len(completion) != 2:
+        raise ValueError(
+            f"incomplete panel job for {export.document_id} ({job_id}): "
+            "reply_completion must name both configured panel sources. "
+            f"{rebuild}"
+        )
     incomplete = [
         f"{source}: {'missing' if done is None else 'failed'}"
         for source, done in sorted(completion.items())
@@ -160,20 +179,32 @@ def _require_reviewable_job(export: _ReviewExport, cache: Mapping[str, Any]) -> 
     if incomplete:
         raise ValueError(f"incomplete panel job for {export.document_id}: {', '.join(incomplete)}")
 
-    expected = job_content_marker(job)
-    if REVIEW_SOURCE_KEY in metadata:
-        markers = [metadata[REVIEW_SOURCE_KEY]]
-    else:
-        # Preserve historical snapshots whose jobs predate metadata.review_source.
-        expected = {key: expected[key] for key in ("sha256", "placement_version")}
-        markers = [cache["job_content"]] if "job_content" in cache else []
+    markers: list[object] = [marker]
     if "job_content" in export.model_fields_set:
         markers.append(export.job_content)
-    if not markers:
-        raise ValueError(f"job {job_id} is missing its job content marker. Re-export the review.")
-    expected_json = json.dumps(expected, sort_keys=True)
+    expected_json = json.dumps(job_content_marker(job), sort_keys=True)
     if any(json.dumps(marker, sort_keys=True) != expected_json for marker in markers):
         raise ValueError(f"job {job_id} has a mismatched job content marker. Re-export the review.")
+    return set(completion)
+
+
+def _require_original_candidates(export: _ReviewExport, layers: Collection[Layer]) -> None:
+    class_only = set(layers) == {"class"}
+    missing: set[str] = set()
+    for row in export.tags:
+        if class_only and row.layer != "class":
+            continue
+        original = row.original_record
+        if original is None or original.primary is None:
+            missing.add(f"{row.layer}: original_record.primary")
+        if original is None or original.backups is None:
+            missing.add(f"{row.layer}: original_record.backups")
+    if missing:
+        raise ValueError(
+            f"review export for {export.document_id} is missing "
+            f"{', '.join(sorted(missing))}. Re-export with original candidates, "
+            "or use --layers class if the class rows have originals."
+        )
 
 
 def _bind_review_export(
@@ -181,6 +212,7 @@ def _bind_review_export(
     panel_jobs: Path | None,
     documents: Mapping[str, SpanDocument],
     ontology_sha256: str,
+    layers: Collection[Layer],
 ) -> list[SpanAnnotation]:
     if panel_jobs is None:
         raise ValueError("supply --panel-jobs for native folio-enrich review exports")
@@ -208,11 +240,14 @@ def _bind_review_export(
         raise ValueError(f"panel job input changed for {document.document_id}")
     if "questioned_verdicts" in metadata:
         raise ValueError(f"job {job_id} is a verdict-check job. Supply the original panel job.")
-    _require_reviewable_job(export, cache)
+    sources = _require_reviewable_job(export, job)
+    _require_original_candidates(export, layers)
     originals = {
         enrich_tag_id(job["review_set"], tag.key, metadata.get("tag_id_namespace")): tag
         for tag in TypeAdapter(list[SpanAnnotation]).validate_python(metadata["span_annotations"])
     }
+    if any(set(tag.sources) - sources for tag in originals.values()):
+        raise ValueError(f"panel tag sources differ from reply_completion for {document.document_id}")
     job_rows = {
         (layer, tag["id"]): tag
         for layer, collection in _JOB_COLLECTIONS.items()
@@ -245,10 +280,13 @@ def _bind_review_export(
         ):
             raise ValueError(f"review export does not match original panel tag {tag_id}")
         seen.add(tag_id)
+        if row.layer not in layers:
+            continue
         expected = _original_record(row.layer, job_row)
         if expected.primary.folio_iri != original.concept:
             raise ValueError(f"panel job has conflicting primary candidates for tag {tag_id}")
-        action, final = _effective_verdict(row, expected)
+        supplied = _OriginalRecord.model_validate(row.original_record, from_attributes=True)
+        action, final = _effective_verdict(row, supplied, expected)
         verdicts.append(
             SpanAnnotation.model_validate(
                 {
@@ -268,9 +306,13 @@ def review_export_annotations(
     panel_jobs: Path | None,
     documents: Mapping[str, SpanDocument],
     ontology_sha256: str,
+    *,
+    layers: Collection[Layer] = LAYERS,
 ) -> list[SpanAnnotation]:
     """Bind a folio-enrich review export to its original panel job and document."""
-    return _bind_review_export(_parse_review_export(payload), panel_jobs, documents, ontology_sha256)
+    return _bind_review_export(
+        _parse_review_export(payload), panel_jobs, documents, ontology_sha256, layers,
+    )
 
 
 def load_review_snapshots(
@@ -278,6 +320,8 @@ def load_review_snapshots(
     panel_jobs: Path | None,
     documents: Mapping[str, SpanDocument],
     ontology_sha256: str,
+    *,
+    layers: Collection[Layer] = LAYERS,
 ) -> dict[str, list[SpanAnnotation]]:
     """Read snapshots keyed by document, including empty snapshots."""
     snapshots: dict[str, tuple[Path, _ReviewExport]] = {}
@@ -296,7 +340,9 @@ def load_review_snapshots(
     verdicts: dict[str, list[SpanAnnotation]] = {}
     for document_id, (path, export) in snapshots.items():
         try:
-            verdicts[document_id] = _bind_review_export(export, panel_jobs, documents, ontology_sha256)
+            verdicts[document_id] = _bind_review_export(
+                export, panel_jobs, documents, ontology_sha256, layers,
+            )
         except (IndexError, KeyError, OSError, RecursionError, TypeError, ValueError) as exc:
             raise ValueError(f"{path} failed review validation ({exc})") from exc
     return verdicts
@@ -307,9 +353,11 @@ def load_review_exports(
     panel_jobs: Path | None,
     documents: Mapping[str, SpanDocument],
     ontology_sha256: str,
+    *,
+    layers: Collection[Layer] = LAYERS,
 ) -> list[SpanAnnotation]:
     """Read the annotations from at most one native review snapshot per document."""
-    snapshots = load_review_snapshots(paths, panel_jobs, documents, ontology_sha256)
+    snapshots = load_review_snapshots(paths, panel_jobs, documents, ontology_sha256, layers=layers)
     return [tag for snapshot in snapshots.values() for tag in snapshot]
 
 
@@ -377,7 +425,7 @@ def check_verdicts(
         if tag.reviewer_verdict == "unreviewed":
             continue
         final = _final(tag)
-        agreed = len(set(tag.sources)) >= 2
+        agreed = tag.panel_agreed
         if final is None and not agreed:
             continue
         handle = f"v{len(entries) + 1}"

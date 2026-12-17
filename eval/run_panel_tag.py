@@ -257,12 +257,15 @@ def run_panel(
             relocate=relocate,
         ):
             document = by_id[collected.document_id]
-            votes = {name: reply.tags for name, reply in collected.replies.items()}
-            result = merge_panel(votes)
             reply_completion = dict.fromkeys(runners, None) | {
                 name: None if reply.error == "missing_reply" else reply.succeeded
                 for name, reply in collected.replies.items()
             }
+            votes = {
+                source: collected.replies[source].tags if succeeded is True else ()
+                for source, succeeded in reply_completion.items()
+            }
+            result = merge_panel(votes)
             # A partial merge can produce a review job. Only complete pairs contribute scores.
             paired = bool(reply_completion) and all(reply_completion.values())
             if paired:

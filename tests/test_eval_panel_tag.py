@@ -640,6 +640,51 @@ def test_reported_error_with_zero_tags_retries_only_failed_source(tmp_path):
     assert not resumed.replies["second"].tags
 
 
+def test_reported_error_with_a_claim_keeps_checkpoint_but_excludes_vote(ontology_file, tmp_path):
+    from run_panel_tag import run_panel
+
+    claim = {**TAG, "concept": "https://folio.openlegalstandard.org/Rclaim"}
+    raw = json.dumps({"tags": [claim], "error": "lookup stopped after first tag"})
+    empty = FakeRunner([])
+    output = tmp_path / "panel"
+
+    def run(peer, *, relocate=False):
+        run_panel(
+            [document(text="Claim")], {"a": empty, "b": peer},
+            ontology=ontology_file, template=TEMPLATE, output=output,
+            model_identities={"a": "fake", "b": "fake"}, passage_gold={},
+            relocate=relocate,
+        )
+        report = json.loads((output / "panel-report.json").read_text())["documents"]["doc-0"]
+        job = json.loads((output / "jobs" / f"{report['job_id']}.json").read_text())
+        return report, job["cache"]["job"]["result"]
+
+    report, result = run(lambda *_: RunnerReply(raw))
+    assert report["agreement"] is None
+    assert report["replies"]["b"]["error"] == "reported_error"
+    assert result["metadata"]["review_source"]["reply_completion"] == {"a": True, "b": False}
+    assert result["annotations"] == result["metadata"]["span_annotations"] == []
+    (checkpoint,) = (output / "checkpoints").glob("*.json")
+    saved = json.loads(checkpoint.read_bytes())
+    assert saved["replies"]["b"]["raw_reply"] == raw
+    assert [row["text"] for row in saved["replies"]["b"]["tags"]] == ["Claim"]
+
+    # Simulate a checkpoint from the old parser, which treated the same reply as a success.
+    saved["replies"]["b"].pop("reply_version", None)
+    saved["replies"]["b"]["error"] = None
+    checkpoint.write_text(json.dumps(saved))
+    relocated, _ = run(lambda *_: pytest.fail("relocate called a runner"), relocate=True)
+    assert relocated == report
+    saved["replies"]["a"].pop("reply_version", None)
+    checkpoint.write_text(json.dumps(saved))
+    corrected = FakeRunner(claim)
+    report, result = run(corrected)
+    assert len(empty.prompts) == len(corrected.prompts) == 1
+    assert report["agreement"]["fn"] == 1
+    assert result["metadata"]["review_source"]["reply_completion"] == {"a": True, "b": True}
+    assert [row["text"] for row in result["metadata"]["span_annotations"]] == ["Claim"]
+
+
 def test_all_unlocatable_vote_retries_only_that_source_and_reports_partial_coverage(
     ontology_file, tmp_path
 ):
