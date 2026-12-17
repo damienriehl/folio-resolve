@@ -1,14 +1,31 @@
 import logging
+from importlib.util import find_spec
 
 import pytest
-from folio_eval.concept_card import concept_card, coverage_counts, coverage_markdown, sibling_iris
+from folio_eval.concept_card import (
+    ConceptCard,
+    concept_card,
+    coverage_counts,
+    coverage_markdown,
+    sibling_iris,
+)
 from folio_eval.span_ontology import immediate_neighbors, load_snapshot
 
 PREFIX = "https://folio.openlegalstandard.org/"
 
 
+def assert_render_cap(card):
+    at_cap = card.render(max_chars=len(card.render()) - 10)
+    assert "Translations:" not in at_cap
+    assert "Examples: A short example." in at_cap
+    assert "Parent path: First branch" in at_cap
+    assert "Definition: A full definition." in card.render(max_chars=1)
+
+
 @pytest.fixture
 def snapshot(tmp_path):
+    if find_spec("folio") is None:
+        pytest.skip("requires folio-python")
     path = tmp_path / "ontology.owl"
     path.write_text(
         """<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
@@ -66,6 +83,7 @@ def test_full_concept_card_renders_fields_in_order(snapshot):
         "Cross-references: https://example.org/reference",
         "Parent path: First branch",
     ]
+    assert_render_cap(card)
 
 
 def test_undefined_card_omits_definition(snapshot):
@@ -75,14 +93,19 @@ def test_undefined_card_omits_definition(snapshot):
     assert "Definition:" not in card.render()
 
 
-def test_cap_trims_translations_before_examples_and_keeps_path(snapshot):
-    graph, _ = load_snapshot(snapshot)
-    card = concept_card(graph, PREFIX + "Rfull")
-    at_cap = card.render(max_chars=len(card.render()) - 10)
-    assert "Translations:" not in at_cap
-    assert "Examples: A short example." in at_cap
-    assert "Parent path: First branch" in at_cap
-    assert "Definition: A full definition." in card.render(max_chars=1)
+def test_cap_trims_translations_before_examples_and_keeps_path():
+    card = ConceptCard(
+        iri=PREFIX + "Rfull",
+        preferred_label="Preferred label",
+        definition="A full definition.",
+        synonyms=("Another term",),
+        hidden_label="A search hint",
+        examples=("A short example.",),
+        translations=(("fr", "Une traduction longue"),),
+        cross_references=("https://example.org/reference",),
+        parent_path=("First branch",),
+    )
+    assert_render_cap(card)
 
 
 def test_coverage_branch_counts_reconcile_on_polyhierarchy(snapshot):

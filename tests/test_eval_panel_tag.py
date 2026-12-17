@@ -3,6 +3,7 @@ import random
 import re
 import subprocess
 import sys
+from importlib.util import find_spec
 from pathlib import Path
 
 import pytest
@@ -298,7 +299,7 @@ def test_prompts_are_blind_to_other_model_outputs(tmp_path):
 
 
 @pytest.fixture
-def ontology_file(tmp_path):
+def owl_file(tmp_path):
     ontology = tmp_path / "ontology.owl"
     ontology.write_text(
         """<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
@@ -330,6 +331,13 @@ def ontology_file(tmp_path):
         encoding="utf-8",
     )
     return ontology
+
+
+@pytest.fixture
+def ontology_file(owl_file):
+    if find_spec("folio") is None:
+        pytest.skip("requires folio-python")
+    return owl_file
 
 
 def test_read_only_lookup_command_supports_all_operations(ontology_file, tmp_path):
@@ -808,10 +816,14 @@ def test_failed_first_job_sync_leaves_no_visible_job(tmp_path, monkeypatch):
     ],
 )
 def test_panel_startup_recovers_interrupted_publication(
-    ontology_file, tmp_path, monkeypatch, has_prior, damage, finish,
+    owl_file, tmp_path, monkeypatch, has_prior, damage, finish,
 ):
     import run_panel_tag as panel
     from folio_eval.enrich_job_export import enrich_job
+
+    # Restart uses no documents, so recovery never looks up ontology entries.
+    if find_spec("folio") is None:
+        monkeypatch.setattr(panel, "load_snapshot", lambda _: (None, HASH))
 
     doc = document()
     jobs = tmp_path / "jobs"
@@ -893,7 +905,7 @@ panel._publish_job(output, "doc-0", job)
     def restart():
         panel.run_panel(
             [], dict.fromkeys(("a", "b"), FakeRunner(stop_after=0)),
-            ontology=ontology_file, template=TEMPLATE, output=tmp_path,
+            ontology=owl_file, template=TEMPLATE, output=tmp_path,
             model_identities={"a": "fake", "b": "fake"}, passage_gold={},
         )
 
@@ -1351,14 +1363,14 @@ def test_success_is_checkpointed_before_the_other_runner_is_interrupted(tmp_path
     assert all(reply.error is None for reply in resumed.replies.values())
 
 
-def test_launcher_rejects_second_ontology_option(ontology_file, tmp_path):
+def test_launcher_rejects_second_ontology_option(owl_file, tmp_path):
     import subprocess
 
     from folio_eval.panel_tag import lookup_workspace
 
     other = tmp_path / "other.owl"
-    other.write_text(ontology_file.read_text().replace("Rclaim", "Rreplacement"))
-    with lookup_workspace(ontology_file, tmp_path / "lookup") as cwd:
+    other.write_text(owl_file.read_text().replace("Rclaim", "Rreplacement"))
+    with lookup_workspace(owl_file, tmp_path / "lookup") as cwd:
         rejected = subprocess.run(
             [
                 "./folio-lookup",
