@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import os
 import shlex
 import subprocess
 import sys
@@ -32,6 +33,7 @@ from .verifier_collect import Runner, RunnerReply
 
 LOGGER = logging.getLogger(__name__)
 CHECKPOINT_VERSION = 1
+ENV = "/usr/bin/env"
 ConceptExists = Callable[[str, Layer], bool]
 
 
@@ -208,10 +210,27 @@ def collect_panel(
         )
 
 
+# Auth stays in the CLI process. The lookup launcher starts with an empty environment.
+_CLI_AUTH = {
+    "codex": {"CODEX_HOME", "CODEX_API_KEY", "OPENAI_API_KEY"},
+    "claude": {
+        "CLAUDE_CONFIG_DIR",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+    },
+}
+
+
 def _run_cli(argv: list[str], prompt: str, cwd: Path, timeout: float) -> str:
+    allowed = {"PATH", "HOME", "LANG"} | _CLI_AUTH[argv[0]]
+    env = {
+        key: value for key, value in os.environ.items() if key in allowed or key.startswith("LC_")
+    }
     result = subprocess.run(
         argv,
         cwd=cwd,
+        env=env,
         input=prompt,
         capture_output=True,
         text=True,
@@ -219,6 +238,10 @@ def _run_cli(argv: list[str], prompt: str, cwd: Path, timeout: float) -> str:
         check=True,
     )
     return result.stdout
+
+
+def _lookup_args(cwd: Path) -> list[str]:
+    return ["-i", str(cwd / "folio-lookup"), "--mcp"]
 
 
 @dataclass(frozen=True)
@@ -240,6 +263,32 @@ class LookupCodexRunner:
             "read-only",
             "--json",
             "--ignore-user-config",
+            "--ignore-rules",
+            "--strict-config",
+            "--disable",
+            "shell_tool",
+            "--disable",
+            "apps",
+            "--disable",
+            "plugins",
+            "--disable",
+            "remote_plugin",
+            "--disable",
+            "multi_agent",
+            "--disable",
+            "multi_agent_v2",
+            "-c",
+            'web_search="disabled"',
+            "-c",
+            'shell_environment_policy.inherit="none"',
+            "-c",
+            f"mcp_servers.folio.command={json.dumps(ENV)}",
+            "-c",
+            f"mcp_servers.folio.args={json.dumps(_lookup_args(cwd), ensure_ascii=False)}",
+            "-c",
+            'mcp_servers.folio.enabled_tools=["lookup"]',
+            "-c",
+            "mcp_servers.folio.required=true",
             "--model",
             self.model,
             "-",
@@ -273,6 +322,7 @@ class LookupClaudeRunner:
     timeout: float = 900
 
     def __call__(self, prompt: str, cwd: Path) -> RunnerReply:
+        mcp = {"mcpServers": {"folio": {"command": ENV, "args": _lookup_args(cwd)}}}
         argv = [
             "claude",
             "-p",
@@ -282,13 +332,17 @@ class LookupClaudeRunner:
             self.model,
             "--no-session-persistence",
             "--disable-slash-commands",
+            "--no-chrome",
             "--setting-sources",
             "",
+            "--restricted",
             "--strict-mcp-config",
+            "--mcp-config",
+            json.dumps(mcp),
             "--tools",
-            "Bash",
+            "",
             "--allowedTools",
-            "Bash(./folio-lookup *)",
+            "mcp__folio__lookup",
             "--permission-mode",
             "dontAsk",
         ]
@@ -300,17 +354,21 @@ class LookupClaudeRunner:
 
 @contextmanager
 def lookup_workspace(ontology: Path, directory: Path) -> Iterator[Path]:
-    """Stage only the lookup launcher and pinned OWL in the runner directory."""
-    directory.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="panel-lookup-", dir=directory.resolve()) as temp:
-        cwd = Path(temp)
+    """Stage the lookup separately from checkpoints and review output."""
+    with tempfile.TemporaryDirectory(prefix="panel-lookup-") as temp:
+        cwd = Path(temp).resolve()
+        if directory.resolve() in cwd.parents:
+            raise ValueError("set TMPDIR outside the panel output directory")
         snapshot = cwd / "FOLIO.owl"
         snapshot.write_bytes(ontology.read_bytes())
         snapshot.chmod(0o444)
         launcher = cwd / "folio-lookup"
         program = Path(__file__).resolve().parents[1] / "run_folio_lookup.py"
-        argv = shlex.join([sys.executable, str(program), "--ontology", str(snapshot)])
-        launcher.write_text(f'#!/bin/sh\nexec {argv} "$@"\n', encoding="utf-8")
+        argv = shlex.join([ENV, "-i", sys.executable, str(program)])
+        launcher.write_text(
+            f'#!/bin/sh\ncd {shlex.quote(str(cwd))} || exit 1\nexec {argv} "$@"\n',
+            encoding="utf-8",
+        )
         launcher.chmod(0o555)
         cwd.chmod(0o555)
         try:

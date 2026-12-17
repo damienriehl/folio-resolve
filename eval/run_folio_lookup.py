@@ -4,17 +4,35 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
+from collections.abc import Callable
+from functools import cache
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated, Literal
 
 from folio_eval.concept_card import concept_card
 from folio_eval.span_ontology import load_snapshot, ontology_entry
+from pydantic import BaseModel, ConfigDict, Field
 
 if TYPE_CHECKING:
     from folio import FOLIO
 
 
-def lookup(graph: FOLIO, operation: str, value: str, limit: int = 10) -> list[dict[str, str]]:
+Operation = Literal["search", "card", "parents", "children"]
+
+
+class LookupRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    operation: Operation
+    query: Annotated[str, Field(min_length=1)]
+    limit: Annotated[int, Field(ge=1, le=20)] = 10
+
+
+_MCP_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
+
+
+def lookup(graph: FOLIO, operation: Operation, value: str, limit: int = 10) -> list[dict[str, str]]:
     if operation == "search":
         folded = value.casefold()
         properties = sorted(
@@ -62,20 +80,86 @@ def lookup(graph: FOLIO, operation: str, value: str, limit: int = 10) -> list[di
             "layer": "class" if graph[iri] else "property",
             "card": concept_card(graph, iri).render(),
         }
-        for iri in iris
+        for iri in iris[:limit]
     ]
 
 
+def _tool_result(
+    name: object, arguments: object, snapshot: Callable[[], tuple[FOLIO, str]]
+) -> dict[str, object]:
+    try:
+        if name != "lookup":
+            raise ValueError
+        query = LookupRequest.model_validate(arguments)
+    except ValueError:
+        return _tool_error("Invalid FOLIO lookup request.")
+    graph, digest = snapshot()
+    try:
+        rows = lookup(graph, query.operation, query.query, query.limit)
+    except KeyError:
+        return _tool_error("Concept is absent from this snapshot.")
+    payload = json.dumps({"ontology_sha256": digest, "concepts": rows}, ensure_ascii=False)
+    return {"content": [{"type": "text", "text": payload}]}
+
+
+def _tool_error(message: str) -> dict[str, object]:
+    return {"isError": True, "content": [{"type": "text", "text": message}]}
+
+
+def _serve_mcp(snapshot_path: Path) -> None:
+    """Serve the one lookup tool over newline-delimited MCP stdio."""
+    snapshot = cache(lambda: load_snapshot(snapshot_path))
+    for line in sys.stdin:
+        try:
+            request = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(request, dict) or "id" not in request:
+            continue  # MCP notifications do not get replies.
+        response: dict[str, object] = {"jsonrpc": "2.0", "id": request["id"]}
+        method = request.get("method")
+        params = request.get("params")
+        if not isinstance(params, dict):
+            params = {}
+        if method == "initialize":
+            version = params.get("protocolVersion")
+            response["result"] = {
+                "protocolVersion": version if version in _MCP_VERSIONS else _MCP_VERSIONS[0],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "folio", "version": "1"},
+            }
+        elif method == "ping":
+            response["result"] = {}
+        elif method == "tools/list":
+            response["result"] = {
+                "tools": [
+                    {
+                        "name": "lookup",
+                        "description": "Search FOLIO labels or retrieve concept cards, parents, and children from the pinned snapshot.",
+                        "inputSchema": LookupRequest.model_json_schema(),
+                    }
+                ]
+            }
+        elif method == "tools/call":
+            response["result"] = _tool_result(params.get("name"), params.get("arguments"), snapshot)
+        else:
+            response["error"] = {"code": -32601, "message": "Method not found"}
+        print(json.dumps(response, ensure_ascii=False), flush=True)
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--ontology", type=Path, required=True)
+    snapshot = Path("FOLIO.owl")
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    if sys.argv[1:] == ["--mcp"]:
+        _serve_mcp(snapshot)
+        return
     parser.add_argument("operation", choices=("search", "card", "parents", "children"))
-    parser.add_argument("value")
+    parser.add_argument("query")
     parser.add_argument("--limit", type=int, choices=range(1, 21), default=10, metavar="1-20")
     args = parser.parse_args()
-    graph, digest = load_snapshot(args.ontology)
+    graph, digest = load_snapshot(snapshot)
     try:
-        rows = lookup(graph, args.operation, args.value, args.limit)
+        rows = lookup(graph, args.operation, args.query, args.limit)
     except KeyError:
         parser.error("concept is absent from this snapshot")
     print(json.dumps({"ontology_sha256": digest, "concepts": rows}, ensure_ascii=False, indent=2))

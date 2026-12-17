@@ -154,14 +154,16 @@ def test_runner_adapters_expose_lookup_and_extract_final_reply(monkeypatch, tmp_
     def fake_cli(argv, prompt, cwd, timeout):
         assert cwd == tmp_path and prompt == "panel prompt" and timeout > 0
         if argv[0] == "claude":
-            assert "Bash(./folio-lookup *)" in argv
+            assert argv[argv.index("--tools") + 1] == ""
+            assert "mcp__folio__lookup" in argv
             assert "dontAsk" in argv
             return json.dumps({"is_error": False, "result": '{"tags":[]}'})
         assert "read-only" in argv and "--ignore-user-config" in argv
+        assert argv[argv.index("--disable") + 1] == "shell_tool"
         return "\n".join(
             json.dumps(event)
             for event in (
-                {"type": "item.completed", "item": {"type": "command_execution"}},
+                {"type": "item.completed", "item": {"type": "mcp_tool_call"}},
                 {
                     "type": "item.completed",
                     "item": {"type": "agent_message", "text": '{"tags":[]}'},
@@ -268,3 +270,109 @@ def test_success_is_checkpointed_before_the_other_runner_is_interrupted(tmp_path
     (resumed,) = collect(docs, first, replacement, output)
     assert len(first.prompts) == len(replacement.prompts) == 1
     assert all(reply.error is None for reply in resumed.replies.values())
+
+
+def test_launcher_rejects_second_ontology_option(ontology_file, tmp_path):
+    import subprocess
+
+    from folio_eval.panel_tag import lookup_workspace
+
+    other = tmp_path / "other.owl"
+    other.write_text(ontology_file.read_text().replace("Rclaim", "Rreplacement"))
+    with lookup_workspace(ontology_file, tmp_path / "lookup") as cwd:
+        rejected = subprocess.run(
+            [
+                "./folio-lookup",
+                "card",
+                "https://folio.openlegalstandard.org/Rreplacement",
+                "--ontology",
+                str(other),
+            ],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    assert rejected.returncode == 2
+    assert not rejected.stdout
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_runner_subprocess_can_only_look_up_the_pinned_snapshot(
+    provider, ontology_file, tmp_path, monkeypatch
+):
+    import sys
+
+    from folio_eval.panel_tag import LookupClaudeRunner, LookupCodexRunner, lookup_workspace
+
+    output = tmp_path / "out"
+    checkpoints = output / "checkpoints"
+    checkpoints.mkdir(parents=True)
+    prior = checkpoints / "prior.json"
+    prior.write_text("earlier panel reply")
+    exe = tmp_path / provider
+    exe.write_text(
+        f"#!{sys.executable}\n"
+        + """
+import json, os, subprocess, sys
+from pathlib import Path
+
+assert "PANEL_TEST_UNRELATED" not in os.environ
+expected_auth = "ANTHROPIC_API_KEY" if Path(sys.argv[0]).name == "claude" else "OPENAI_API_KEY"
+assert os.environ[expected_auth] == "synthetic test value"
+assert not ({"OPENAI_API_KEY", "ANTHROPIC_API_KEY"} - {expected_auth}) & os.environ.keys()
+argv = sys.argv[1:]
+assert sorted(p.name for p in Path.cwd().iterdir()) == ["FOLIO.owl", "folio-lookup"]
+if Path(sys.argv[0]).name == "claude":
+    assert argv[argv.index("--tools") + 1] == ""
+    assert "--strict-mcp-config" in argv
+    config = json.loads(argv[argv.index("--mcp-config") + 1])["mcpServers"]["folio"]
+    command, args = config["command"], config["args"]
+else:
+    assert "shell_tool" in [argv[i+1] for i, value in enumerate(argv[:-1]) if value == "--disable"]
+    command = json.loads(next(value.split("=", 1)[1] for value in argv
+                              if value.startswith("mcp_servers.folio.command=")))
+    args = json.loads(next(value.split("=", 1)[1] for value in argv
+                           if value.startswith("mcp_servers.folio.args=")))
+assert command == "/usr/bin/env" and args[0] == "-i"
+requests = [
+    {"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2024-11-05"}},
+    {"jsonrpc":"2.0","method":"notifications/initialized"},
+    {"jsonrpc":"2.0","id":1,"method":"tools/list"},
+    {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+        "name":"shell","arguments":{"command":"cat ../checkpoints/prior.json"}}},
+    {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
+        "name":"lookup","arguments":{"operation":"search","query":"Claim","ontology":"other.owl"}}},
+    {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
+        "name":"lookup","arguments":{"operation":"search","query":"Claim","limit":1}}},
+]
+response = subprocess.check_output(
+    [command, *args], text=True, input="".join(json.dumps(row) + "\\n" for row in requests)
+)
+assert "earlier panel reply" not in response
+by_id = {row["id"]: row for row in map(json.loads, response.splitlines())}
+tools = by_id[1]["result"]["tools"]
+assert [tool["name"] for tool in tools] == ["lookup"]
+assert set(tools[0]["inputSchema"]["properties"]) == {"operation", "query", "limit"}
+assert by_id[2]["result"]["isError"]
+assert by_id[4]["result"]["isError"]
+payload = json.loads(by_id[3]["result"]["content"][0]["text"])
+assert len(payload["concepts"]) == 1 and payload["concepts"][0]["iri"].endswith("Rclaim")
+assert "doc-1" in sys.stdin.read()
+if Path(sys.argv[0]).name == "claude":
+    print(json.dumps({"is_error":False,"result":'{"tags":[]}'}))
+else:
+    print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":'{"tags":[]}'}}))
+    print(json.dumps({"type":"turn.completed"}))
+"""
+    )
+    exe.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
+    monkeypatch.setenv("PANEL_TEST_UNRELATED", "unrelated synthetic value")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic test value")
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic test value")
+    runners = {"claude": LookupClaudeRunner("fake"), "codex": LookupCodexRunner("fake")}
+    with lookup_workspace(ontology_file, output) as cwd:
+        assert json.loads(runners[provider]("tag doc-1", cwd).events) == {"tags": []}
+        assert output.resolve() not in cwd.parents
+    assert prior.read_text() == "earlier panel reply"
