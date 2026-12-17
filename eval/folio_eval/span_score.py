@@ -1,0 +1,195 @@
+"""Strict and lenient micro scores over distinct span-layer-concept keys."""
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict, deque
+from collections.abc import Callable, Iterable, Mapping, Set
+from dataclasses import asdict, dataclass
+from functools import cache
+
+from .span_schema import LAYERS, Layer, SpanAnnotation, SpanDocument, SpanKey
+
+
+@dataclass(frozen=True)
+class Counts:
+    tp: int = 0
+    fp: int = 0
+    fn: int = 0
+
+    @property
+    def precision(self) -> float:
+        return self.tp / (self.tp + self.fp) if self.tp + self.fp else 0.0
+
+    @property
+    def recall(self) -> float:
+        return self.tp / (self.tp + self.fn) if self.tp + self.fn else 0.0
+
+    @property
+    def f1(self) -> float:
+        denominator = 2 * self.tp + self.fp + self.fn
+        return 2 * self.tp / denominator if denominator else 0.0
+
+    def to_json(self) -> dict[str, int | float]:
+        return {**asdict(self), "precision": self.precision, "recall": self.recall, "f1": self.f1}
+
+
+@dataclass(frozen=True)
+class ScoreTable:
+    overall: Counts
+    by_layer: dict[str, Counts]
+    by_document_type: dict[str, Counts]
+    by_definition: dict[str, Counts]
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            "overall": self.overall.to_json(),
+            "by_layer": {key: row.to_json() for key, row in self.by_layer.items()},
+            "by_document_type": {key: row.to_json() for key, row in self.by_document_type.items()},
+            "by_definition": {key: row.to_json() for key, row in self.by_definition.items()},
+        }
+
+
+@dataclass(frozen=True)
+class SpanScores:
+    strict: ScoreTable
+    lenient: ScoreTable
+
+
+def _lenient_matches(
+    predicted: set[SpanKey],
+    gold: set[SpanKey],
+    neighbors: Callable[[str], Set[str]],
+) -> dict[SpanKey, SpanKey]:
+    """Maximize one-to-one matches, preferring strict matches when tied."""
+    groups: dict[tuple[str, Layer], list[SpanKey]] = defaultdict(list)
+    for key in sorted(gold):
+        groups[key[0], key[3]].append(key)
+
+    related = cache(neighbors)
+    adjacency: dict[SpanKey, list[SpanKey]] = {}
+    for key in sorted(predicted):
+        document, start, end, layer, concept = key
+        candidates = [
+            target
+            for target in groups[document, layer]
+            if start < target[2]
+            and target[1] < end
+            and (concept == target[4] or concept in related(target[4]))
+        ]
+        adjacency[key] = sorted(candidates, key=lambda target: (target != key, target))
+
+    gold_to_pred = {key: key for key in sorted(predicted & gold)}
+    pred_to_gold = gold_to_pred.copy()
+    for start_key in sorted(predicted - gold):
+        visited: dict[SpanKey, SpanKey] = {}
+        queue = deque([start_key])
+        while queue:
+            key = queue.popleft()
+            for target in adjacency[key]:
+                if target in visited:
+                    continue
+                visited[target] = key
+                if target in gold_to_pred:
+                    queue.append(gold_to_pred[target])
+                    continue
+                # Flip the alternating path from the free gold key back to the
+                # free predicted key, preserving every previously matched row.
+                free: SpanKey | None = target
+                while free is not None:
+                    prev = visited[free]
+                    gold_to_pred[free] = prev
+                    previous_gold = pred_to_gold.get(prev)
+                    pred_to_gold[prev] = free
+                    free = previous_gold
+                queue.clear()
+                break
+    return pred_to_gold
+
+
+def _table(
+    predicted: set[SpanKey],
+    gold: set[SpanKey],
+    matches: Mapping[SpanKey, SpanKey],
+    document_types: Mapping[str, str],
+    defined: Callable[[str], bool],
+) -> ScoreTable:
+    overall: Counter[str] = Counter()
+    layers: dict[str, Counter[str]] = {layer: Counter() for layer in LAYERS}
+    types: dict[str, Counter[str]] = {
+        kind: Counter() for kind in sorted(set(document_types.values()))
+    }
+    definition: dict[str, Counter[str]] = {"has_definition": Counter(), "no_definition": Counter()}
+    matched_gold = set(matches.values())
+    for outcome, keys in (
+        ("tp", matched_gold),
+        ("fp", predicted - matches.keys()),
+        ("fn", gold - matched_gold),
+    ):
+        for doc, _, _, layer, concept in keys:
+            split = "has_definition" if defined(concept) else "no_definition"
+            for bucket in (overall, layers[layer], types[document_types[doc]], definition[split]):
+                bucket[outcome] += 1
+    return ScoreTable(
+        Counts(**overall),
+        {key: Counts(**value) for key, value in layers.items()},
+        {key: Counts(**value) for key, value in types.items()},
+        {key: Counts(**value) for key, value in definition.items()},
+    )
+
+
+def score_spans(
+    predicted: Iterable[SpanAnnotation],
+    gold: Iterable[SpanAnnotation],
+    documents: Iterable[SpanDocument],
+    *,
+    neighbors: Callable[[str], Set[str]],
+    has_definition: Callable[[str], bool],
+) -> SpanScores:
+    """Matched rows use the gold definition split. Unmatched predictions use their own."""
+    by_id: dict[str, SpanDocument] = {}
+    for document in documents:
+        if document.document_id in by_id:
+            raise ValueError(f"duplicate document: {document.document_id}")
+        by_id[document.document_id] = document
+
+    def keys(annotations: Iterable[SpanAnnotation], *, reviewed: bool = False) -> set[SpanKey]:
+        result: set[SpanKey] = set()
+        for tag in annotations:
+            if tag.document_id not in by_id:
+                raise ValueError(f"unknown document: {tag.document_id}")
+            tag.quoted_text(by_id[tag.document_id])
+            if reviewed and tag.reviewer_verdict == "rejected":
+                continue
+            concept = (tag.final_concept or tag.concept) if reviewed else tag.concept
+            result.add((tag.document_id, tag.start, tag.end, tag.layer, concept))
+        return result
+
+    pred_keys, gold_keys = keys(predicted), keys(gold, reviewed=True)
+    strict = {key: key for key in pred_keys & gold_keys}
+    lenient = _lenient_matches(pred_keys, gold_keys, neighbors)
+    types = {key: doc.document_type for key, doc in by_id.items()}
+    defined = cache(has_definition)
+    return SpanScores(
+        _table(pred_keys, gold_keys, strict, types, defined),
+        _table(pred_keys, gold_keys, lenient, types, defined),
+    )
+
+
+def project_passages(annotations: Iterable[SpanAnnotation]) -> dict[str, set[str]]:
+    """Collapse span-layer keys to the distinct concepts emitted for each passage."""
+    projected: dict[str, set[str]] = defaultdict(set)
+    for annotation in annotations:
+        projected[annotation.document_id].add(annotation.concept)
+    return dict(projected)
+
+
+def score_passages(predicted: Iterable[SpanAnnotation], gold: Mapping[str, Set[str]]) -> Counts:
+    """Use strict concept sets on the specified benchmark cohort."""
+    projected = project_passages(predicted)
+    tp = fp = fn = 0
+    for document_id, expected in gold.items():
+        actual = projected.get(document_id, set())
+        tp += len(actual & expected)
+        fp += len(actual - expected)
+        fn += len(expected - actual)
+    return Counts(tp, fp, fn)
