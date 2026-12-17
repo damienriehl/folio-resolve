@@ -1,0 +1,137 @@
+{
+  "job_id": "5308c38e-73ff-52d0-9f1c-6d33259dc8de",
+  "document_id": "motion",
+  "tags": [
+    {
+      "job_id": "5308c38e-73ff-52d0-9f1c-6d33259dc8de",
+      "document_id": "motion",
+      "tag_id": "d8215be5-f036-5d6d-a156-841df6faf96d",
+      "span": {
+        "start": 0,
+        "end": 5,
+        "text": "Claim"
+      },
+      "layer": "class",
+      "final_concept_iri": "https://example.org/spanbench/petition",
+      "final_concept_label": "Petition",
+      "reviewer_verdict": "confirmed",
+      "original_record": {
+        "primary": {
+          "concept_text": "Claim",
+          "folio_iri": "https://example.org/spanbench/claim",
+          "folio_label": "Claim",
+          "folio_definition": "A legal claim.",
+          "branches": [],
+          "branch_color": null,
+          "confidence": 0.9,
+          "source": "first",
+          "match_type": null,
+          "state": "confirmed",
+          "sources": [
+            "first"
+          ],
+          "hierarchy_path": [],
+          "iri_hash": null,
+          "children_count": null,
+          "translations": null,
+          "folio_examples": [],
+          "folio_notes": null,
+          "folio_see_also": null,
+          "folio_source": null,
+          "folio_alt_labels": [],
+          "folio_editorial_note": null,
+          "folio_comment": null,
+          "folio_description": null,
+          "folio_history_note": null,
+          "folio_country": null,
+          "folio_deprecated": null
+        },
+        "backups": [
+          {
+            "concept_text": "Claim",
+            "folio_iri": "https://example.org/spanbench/petition",
+            "folio_label": "Petition",
+            "folio_definition": "A legal claim.",
+            "branches": [],
+            "branch_color": null,
+            "confidence": 0.9,
+            "source": "panel",
+            "match_type": null,
+            "state": "backup",
+            "reason": "Backup",
+            "sources": [],
+            "hierarchy_path": null,
+            "iri_hash": null,
+            "children_count": null,
+            "translations": null,
+            "folio_examples": [],
+            "folio_notes": null,
+            "folio_see_also": null,
+            "folio_source": null,
+            "folio_alt_labels": [],
+            "folio_editorial_note": null,
+            "folio_comment": null,
+            "folio_description": null,
+            "folio_history_note": null,
+            "folio_country": null,
+            "folio_deprecated": null
+          }
+        ]
+      }
+    },
+    {
+      "job_id": "5308c38e-73ff-52d0-9f1c-6d33259dc8de",
+      "document_id": "motion",
+      "tag_id": "07cb0512-e08f-54ad-9d5c-0b9e35ecfea9",
+      "span": {
+        "start": 0,
+        "end": 5,
+        "text": "Claim"
+      },
+      "layer": "property",
+      "final_concept_iri": "https://example.org/spanbench/claims",
+      "final_concept_label": "Claims",
+      "reviewer_verdict": "unreviewed",
+      "original_record": {
+        "primary": {
+          "folio_iri": "https://example.org/spanbench/claims",
+          "folio_label": "Claims",
+          "folio_definition": "A legal claim.",
+          "folio_examples": [],
+          "folio_alt_labels": [],
+          "domain_iris": [],
+          "range_iris": [],
+          "inverse_of_iri": null,
+          "inverse_of_label": null,
+          "match_type": null
+        },
+        "backups": []
+      }
+    },
+    {
+      "job_id": "5308c38e-73ff-52d0-9f1c-6d33259dc8de",
+      "document_id": "motion",
+      "tag_id": "fbceaf64-d802-5c3c-8367-ca597e31ef41",
+      "span": {
+        "start": 15,
+        "end": 20,
+        "text": "Claim"
+      },
+      "layer": "individual",
+      "final_concept_iri": "https://example.org/spanbench/person",
+      "final_concept_label": "Person",
+      "reviewer_verdict": "unreviewed",
+      "original_record": {
+        "primary": {
+          "annotation_id": null,
+          "folio_iri": "https://example.org/spanbench/person",
+          "folio_label": "Person",
+          "branch": "",
+          "relationship": "instance_of",
+          "confidence": 0.9
+        },
+        "backups": []
+      }
+    }
+  ]
+}
