@@ -43,19 +43,31 @@ Regenerating the audit packet: always pass `--clusters eval/data/reports/cluster
   `placement_version` (the integer retained for the review app's validation
   contract), `document_id` (a string), and `reply_completion` (an object keyed
   by every configured panel source). A source value of `true` means success, including
-  zero tags, `false` means failure, and `null` means the reply is missing. The
-  completion map matches `cache.job.result.metadata.reply_completion`. A reply
-  that reports an error fails even when it contains tags. Its tags stay in the
-  checkpoint for diagnosis. Only a successful retry contributes that source's
-  tags to the merge, agreement, and review jobs. The normalized source digest
-  pinned beside `HARNESS_VERSION` makes changes to the producer modules require
-  an explicit version bump and a new digest entry. The
-  digest is computed from `cache.job` with `id` and the marker's `sha256`
+  zero tags, `false` means failure, and `null` means a missing or unverified
+  reply. The completion map matches `cache.job.result.metadata.reply_completion`.
+  A reply that reports an error fails even when it contains tags. Its tags stay in
+  the checkpoint for diagnosis. Successful replies contribute tags to the merge
+  and review jobs. Agreement requires two successful replies.
+  The normalized source digest pinned beside `HARNESS_VERSION` covers the job
+  producers, lookup program, and default prompt. Changes require a version bump
+  and an appended digest entry. The job body digest is computed from `cache.job`
+  with `id` and the marker's `sha256`
   omitted, using UTF-8 and Python's `json.dumps(body, sort_keys=True)`. The
   exporter pin `0b87d1a2af8be0920c85e6d3f5afae53fa4d0dbb` declares `Job.result`
   as `JobResult` and `JobResult.metadata` as a plain dict in
   `backend/app/models/job.py`. The marker round-trips through those fields
   without a schema change.
+- **Panel checkpoints.** Offline rebuilding with `--relocate` can produce
+  gold-eligible jobs from checkpoints whose required replies all carry valid
+  collection evidence from `MIN_COLLECTION_EVIDENCE_VERSION` (2) or later.
+  Each saved reply records the collecting harness version and provider completion
+  evidence. The event-stream adapter records the completed turn's stream-local
+  number and a digest of that turn's answer. The single-object adapter records
+  the explicit `is_error: false` result flag. Older checkpoints require
+  re-collection in a normal panel run. Offline rebuilding reports saved replies
+  without valid evidence as `unverified` with `reply_completion` set to `null`
+  for those sources. The resulting jobs are for diagnosis. Deliberate manual
+  recomputation of digests and IDs is outside the harness's detection scope.
 - **Folio-enrich.** On import, retain `job.result.metadata.review_source`
   unchanged through every job write, including review edits and serialization.
   Return that same object as the top-level `job_content` key of every native
@@ -74,9 +86,9 @@ Regenerating the audit packet: always pass `--clusters eval/data/reports/cluster
   mismatched marker is refused. The importer, scorer, and verdict-check
   require the job's saved `review_source.harness_version` to equal
   `HARNESS_VERSION` exactly and `reply_completion` to record `true` for both
-  configured sources. Rebuild jobs with missing or different harness versions
-  or missing completion proof from saved replies with `--relocate`, then
-  re-review and export against the rebuilt job. For failed or missing replies,
+  configured sources. Rebuild older jobs from verified saved replies with
+  `--relocate`, or run the panel normally to collect any missing evidence.
+  Then re-review and export against the current job. For incomplete replies,
   the error identifies the document and affected sources. An empty snapshot
   from a successful panel job counts as coverage.
 - **Original candidates.** Every row in the selected layers must be present and provide

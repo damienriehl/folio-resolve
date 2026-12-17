@@ -259,7 +259,7 @@ def run_panel(
         ):
             document = by_id[collected.document_id]
             reply_completion = dict.fromkeys(runners, None) | {
-                name: None if reply.error == "missing_reply" else reply.succeeded
+                name: reply.completion
                 for name, reply in collected.replies.items()
             }
             votes = {
@@ -365,7 +365,8 @@ def main() -> None:
     parser.add_argument(
         "--relocate",
         action="store_true",
-        help="Rebuild review jobs and reports from stored raw replies using the original inputs",
+        help="Rebuild from stored replies using the original inputs. Replies without collection "
+        "evidence are diagnostic only.",
     )
     args = parser.parse_args()
     documents = TypeAdapter(list[SpanDocument]).validate_json(args.documents.read_bytes())

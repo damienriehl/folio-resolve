@@ -7,7 +7,14 @@ from importlib.util import find_spec
 from pathlib import Path
 
 import pytest
-from folio_eval.panel_tag import collect_panel, parse_panel_reply
+from folio_eval.harness_version import HARNESS_VERSION
+from folio_eval.panel_tag import (
+    CollectedReply,
+    CollectionEvidence,
+    NonErrorResult,
+    collect_panel,
+    parse_panel_reply,
+)
 from folio_eval.span_schema import SpanDocument
 from folio_eval.verifier_collect import RunnerReply
 
@@ -33,6 +40,13 @@ def concept_exists(concept, layer):
     return (concept, layer) == ("class-1", "class")
 
 
+def collected_reply(raw):
+    return CollectedReply(
+        raw,
+        CollectionEvidence(harness_version=HARNESS_VERSION, completion=NonErrorResult(is_error=False)),
+    )
+
+
 class FakeRunner:
     def __init__(self, tag=TAG, stop_after=None):
         self.tag = tag
@@ -45,7 +59,7 @@ class FakeRunner:
             raise InterruptedError
         self.prompts.append(prompt)
         tags = self.tag if isinstance(self.tag, list) else [self.tag]
-        return RunnerReply(json.dumps({"tags": tags}))
+        return collected_reply(json.dumps({"tags": tags}))
 
 
 def collect(documents, first, second, output):
@@ -565,6 +579,7 @@ def test_cli_inline_is_tool_free_and_restricts_tags_and_rejections(
         ("claude", json.dumps({"is_error": [], "result": '{"tags":[]}'})),
         ("claude", json.dumps({"is_error": None, "result": '{"tags":[]}'})),
         ("claude", json.dumps({"is_error": 0, "result": '{"tags":[]}'})),
+        ("claude", json.dumps({"result": '{"tags":[]}'})),
         (
             "codex",
             '{"type":"turn.started"}\n'
@@ -595,7 +610,7 @@ def test_cli_inline_is_tool_free_and_restricts_tags_and_rejections(
     ids=[
         "null-event", "null-item", "non-string-answer", "non-object-response",
         "codex-decoder-recursion", "claude-decoder-recursion", "list-error-flag",
-        "null-error-flag", "numeric-error-flag", "failed-turn-stale-answer",
+        "null-error-flag", "numeric-error-flag", "missing-error-flag", "failed-turn-stale-answer",
         "completed-turn-stale-answer", "message-after-failed-turn",
         "stray-message-before-valid-turn",
     ],
@@ -609,7 +624,7 @@ def test_malformed_provider_envelope_is_retryable(tmp_path, monkeypatch, provide
         '{"type": "turn.started"}\n'
         + json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": answer}})
         + '\n{"type": "turn.completed"}'
-        if provider == "codex" else json.dumps({"result": answer})
+        if provider == "codex" else json.dumps({"is_error": False, "result": answer})
     )
     envelopes = iter([malformed, valid])
     monkeypatch.setattr(panel, "_run_cli", lambda *_: next(envelopes))
@@ -624,10 +639,126 @@ def test_malformed_provider_envelope_is_retryable(tmp_path, monkeypatch, provide
     assert len(good.prompts) == 1
 
 
+@pytest.mark.parametrize("evidence", ["missing", "old-version", "wrong-answer"])
+@pytest.mark.parametrize("relocate_first", [False, True])
+def test_legacy_failed_turn_cannot_produce_review_gold(
+    ontology_file, tmp_path, monkeypatch, evidence, relocate_first
+):
+    from folio_eval import panel_tag
+    from folio_eval.verdict_check import review_export_annotations
+    from run_panel_tag import run_panel
+
+    doc = document(text="Claim")
+    claim = "https://folio.openlegalstandard.org/Rclaim"
+    claim_answer = json.dumps({"tags": [{**TAG, "concept": claim}]})
+    empty_answer = '{"tags":[]}'
+    calls = []
+
+    def stream(final_answer):
+        def message(answer):
+            return {"type": "item.completed", "item": {"type": "agent_message", "text": answer}}
+        events = [
+            {"type": "turn.started"}, message(claim_answer), {"type": "turn.failed"},
+            {"type": "turn.started"},
+        ]
+        if final_answer is not None:
+            events.append(message(final_answer))
+        events.append({"type": "turn.completed"})
+        return "\n".join(map(json.dumps, events))
+
+    def provider(argv, *_):
+        calls.append(argv[0])
+        if argv[0] == "codex":
+            return stream(empty_answer)
+        return json.dumps({"is_error": False, "result": claim_answer})
+
+    monkeypatch.setattr(panel_tag, "_run_cli", provider)
+    output = tmp_path / "out"
+    runners = {"claude": panel_tag.LookupClaudeRunner("fake"), "codex": panel_tag.LookupCodexRunner("fake")}
+
+    def run(*, relocate=False):
+        run_panel(
+            [doc], runners, ontology=ontology_file, template=TEMPLATE, output=output,
+            model_identities=dict.fromkeys(runners, "fake"), passage_gold={}, relocate=relocate,
+        )
+        report = json.loads((output / "panel-report.json").read_text())["documents"][doc.document_id]
+        job_path = output / "jobs" / f"{report['job_id']}.json"
+        return report, json.loads(job_path.read_text())["cache"]["job"]["result"]
+
+    def review_snapshots(report, result):
+        (annotation,) = result["annotations"]
+        primary, *backups = annotation["concepts"]
+        export = {
+            "job_id": report["job_id"], "document_id": doc.document_id,
+            "tags": [{
+                "job_id": report["job_id"], "document_id": doc.document_id,
+                "tag_id": annotation["id"], "layer": "class",
+                "span": annotation["span"], "final_concept_iri": claim,
+                "reviewer_verdict": "confirmed",
+                "original_record": {"primary": primary, "backups": backups},
+            }],
+        }
+        return export, {**export, "job_content": result["metadata"]["review_source"]}
+
+    run()
+    (checkpoint,) = (output / "checkpoints").glob("*.json")
+    saved = json.loads(checkpoint.read_text())
+    codex = saved["replies"]["codex"]
+    assert codex["raw_reply"] == empty_answer
+    assert codex["collection"]["harness_version"] == HARNESS_VERSION
+    assert codex["collection"]["completion"]["turn_number"] == 2
+    assert saved["replies"]["claude"]["collection"] == {
+        "harness_version": HARNESS_VERSION,
+        "completion": {"kind": "single_object", "is_error": False},
+    }
+    # The reviewed old adapter saved the last message from this failed/empty-turn stream.
+    monkeypatch.setattr(panel_tag, "_run_cli", lambda *_: stream(None))
+    with pytest.raises(ValueError, match="no answer"):
+        runners["codex"](TEMPLATE, tmp_path)
+    monkeypatch.setattr(panel_tag, "_run_cli", provider)
+    codex["raw_reply"] = claim_answer
+    if evidence == "missing":
+        codex.pop("collection", None)
+        codex["harness_version"] = 1
+    elif evidence == "old-version":
+        codex["collection"]["harness_version"] = 1
+        codex["raw_reply"] = empty_answer
+    checkpoint.write_text(json.dumps(saved))
+
+    if relocate_first:
+        report, result = run(relocate=True)
+        assert calls == ["claude", "codex"]
+        assert report["replies"]["codex"]["error"] == "unverified"
+        assert not report["replies"]["codex"]["succeeded"]
+        assert report["agreement"] is None
+        marker = result["metadata"]["review_source"]
+        assert marker["reply_completion"] == {"claude": True, "codex": None}
+        assert report["replies"]["codex"]["tag_count"] == int(evidence != "old-version")
+        for snapshot in review_snapshots(report, result):
+            with pytest.raises(ValueError, match=r"incomplete panel job.*codex"):
+                review_export_annotations(
+                    snapshot, output / "jobs", {doc.document_id: doc},
+                    result["metadata"]["ontology_sha256"],
+                )
+
+    report, result = run()
+    assert calls == ["claude", "codex", "codex"]
+    assert result["metadata"]["review_source"]["reply_completion"] == {"claude": True, "codex": True}
+    assert report["replies"]["codex"]["tag_count"] == 0
+    for snapshot in review_snapshots(report, result):
+        (annotation,) = review_export_annotations(
+            snapshot, output / "jobs", {doc.document_id: doc},
+            result["metadata"]["ontology_sha256"],
+        )
+        assert annotation.final_concept == claim
+    assert run(relocate=True) == (report, result)
+    assert calls == ["claude", "codex", "codex"]
+
+
 def test_reported_error_with_zero_tags_retries_only_failed_source(tmp_path):
     raw = '{"tags":[],"error":"FOLIO lookup was blocked: interactive approval is unavailable in exec mode."}'
     good = FakeRunner()
-    failed, = collect([document()], good, lambda *_: RunnerReply(raw), tmp_path / "out")
+    failed, = collect([document()], good, lambda *_: collected_reply(raw), tmp_path / "out")
     reply = failed.replies["second"]
     assert not reply.succeeded and reply.error == "reported_error"
     assert reply.raw_reply == raw
@@ -659,7 +790,7 @@ def test_reported_error_with_a_claim_keeps_checkpoint_but_excludes_vote(ontology
         job = json.loads((output / "jobs" / f"{report['job_id']}.json").read_text())
         return report, job["cache"]["job"]["result"]
 
-    report, result = run(lambda *_: RunnerReply(raw))
+    report, result = run(lambda *_: collected_reply(raw))
     assert report["agreement"] is None
     assert report["replies"]["b"]["error"] == "reported_error"
     assert result["metadata"]["review_source"]["reply_completion"] == {"a": True, "b": False}
@@ -669,7 +800,7 @@ def test_reported_error_with_a_claim_keeps_checkpoint_but_excludes_vote(ontology
     assert saved["replies"]["b"]["raw_reply"] == raw
     assert [row["text"] for row in saved["replies"]["b"]["tags"]] == ["Claim"]
 
-    # Simulate a checkpoint from the old parser, which treated the same reply as a success.
+    # Exercise parser migration separately from the provider completion check.
     saved["replies"]["b"].pop("reply_version", None)
     saved["replies"]["b"]["error"] = None
     checkpoint.write_text(json.dumps(saved))
@@ -1146,8 +1277,11 @@ def test_relocate_checkpoint_written_by_730cfed_with_inline_candidates(ontology_
     report = json.loads(first_report)
     assert report["coverage"] == {"complete": 0, "total": 1}
     replies = report["documents"]["doc-0"]["replies"]
-    assert replies["a"]["located"] == 1 and replies["a"]["succeeded"]
+    assert replies["a"]["located"] == 1 and not replies["a"]["succeeded"]
     assert replies["b"]["located"] == 0 and not replies["b"]["succeeded"]
+    assert {reply["error"] for reply in replies.values()} == {"unverified"}
+    metadata = json.loads(first_job)["cache"]["job"]["result"]["metadata"]
+    assert metadata["review_source"]["reply_completion"] == {"a": None, "b": None}
     before = json.loads(fixture.read_bytes())["replies"]
     after = json.loads(path.read_bytes())["replies"]
     assert {name: reply["raw_reply"] for name, reply in before.items()} == {
@@ -1185,22 +1319,24 @@ def test_resume_older_checkpoint_reuses_verified_original_prompt_and_table(
     path.write_text(json.dumps(snapshot))
     claim = {**TAG, "concept": "https://folio.openlegalstandard.org/Rclaim"}
     section = {**TAG, "concept": "https://folio.openlegalstandard.org/Rsection", "quote": "§ 12"}
-    retry = FakeRunner([claim, section])
-    no_retry = FakeRunner(stop_after=0)
+    inline_retry = FakeRunner([claim, section] if inline_failed else claim)
+    mcp_retry = FakeRunner(claim if inline_failed else [claim, section])
     run_panel(
-        [doc], {"a": retry if inline_failed else no_retry, "b": no_retry if inline_failed else retry},
+        [doc], {"a": inline_retry, "b": mcp_retry},
         ontology=ontology_file, template=TEMPLATE, output=tmp_path,
         model_identities={"a": "fake", "b": "fake"}, passage_gold={}, lookup_modes={"a": "inline"},
     )
-    (prompt,) = retry.prompts
+    (inline_prompt,) = inline_retry.prompts
+    (mcp_prompt,) = mcp_retry.prompts
     after = json.loads(path.read_text())
     assert after["fingerprint"] == snapshot["fingerprint"]
+    assert "| https://folio.openlegalstandard.org/Rclaim | Claim |" in inline_prompt
+    assert "| https://folio.openlegalstandard.org/Rsection |" not in inline_prompt
+    assert "| IRI |" not in mcp_prompt
+    assert all(reply["collection"]["harness_version"] == HARNESS_VERSION for reply in after["replies"].values())
     if inline_failed:
-        assert "| https://folio.openlegalstandard.org/Rclaim | Claim |" in prompt
-        assert "| https://folio.openlegalstandard.org/Rsection |" not in prompt
         assert after["replies"]["a"]["dropped_outside_candidates"] == 1
     else:
-        assert "| IRI |" not in prompt
         assert len(after["replies"]["b"]["tags"]) == 2
 
 
@@ -1296,7 +1432,7 @@ def test_panel_job_completion_distinguishes_failed_replies_from_zero_tags(owl_fi
         prompts.append(prompt)
         assert "family" not in prompt and "filing" not in prompt
         if "doc-0" in prompt:
-            return RunnerReply('{"tags": [], "error": "unavailable"}')
+            return collected_reply('{"tags": [], "error": "unavailable"}')
         return FakeRunner([])(prompt, cwd)
 
     failed = SpanDocument(document_id="doc-0", document_type="brief", text="Claim", family="filing")
@@ -1361,7 +1497,7 @@ def test_invalid_reply_retries_only_failed_source_and_excludes_incomplete_pair(
 
     def failed_first(prompt, cwd):
         if "doc-0" in prompt:
-            return RunnerReply(raw_reply)
+            return collected_reply(raw_reply)
         return FakeRunner(voted)(prompt, cwd)
 
     report = run(failed_first)
@@ -1503,6 +1639,10 @@ def test_success_is_checkpointed_before_the_other_runner_is_interrupted(tmp_path
     output = tmp_path / "out"
     with pytest.raises(InterruptedError):
         collect(docs, first, FakeRunner(stop_after=0), output)
+    (checkpoint,) = output.glob("*.json")
+    saved = json.loads(checkpoint.read_text())["replies"]
+    assert saved["first"]["collection"]["harness_version"] == HARNESS_VERSION
+    assert "second" not in saved
     replacement = FakeRunner()
     (resumed,) = collect(docs, first, replacement, output)
     assert len(first.prompts) == len(replacement.prompts) == 1

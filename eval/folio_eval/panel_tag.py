@@ -21,9 +21,9 @@ from pathlib import Path
 from textwrap import shorten
 from typing import TYPE_CHECKING, Annotated, Literal
 
-from pydantic import Field, ValidationError
+from pydantic import Field, ValidationError, field_validator
 
-from .harness_version import HARNESS_VERSION
+from .harness_version import HARNESS_VERSION, MIN_COLLECTION_EVIDENCE_VERSION
 from .span_schema import (
     Layer,
     LineageStep,
@@ -259,6 +259,38 @@ class _SpanLocator:
         return "unlocatable"
 
 
+class CompletedTurn(SpanRecord):
+    kind: Literal["event_stream"] = "event_stream"
+    turn_number: Annotated[int, Field(ge=1)]
+    answer_sha256: str
+
+
+class NonErrorResult(SpanRecord):
+    kind: Literal["single_object"] = "single_object"
+    is_error: bool
+
+
+class CollectionEvidence(SpanRecord):
+    harness_version: int
+    completion: Annotated[CompletedTurn | NonErrorResult, Field(discriminator="kind")]
+
+    def verifies(self, answer: str) -> bool:
+        if self.harness_version < MIN_COLLECTION_EVIDENCE_VERSION:
+            return False
+        if isinstance(self.completion, CompletedTurn):
+            return self.completion.answer_sha256 == _answer_digest(answer)
+        return self.completion.is_error is False
+
+
+def _answer_digest(answer: str) -> str:
+    return hashlib.sha256(answer.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
+@dataclass(frozen=True)
+class CollectedReply(RunnerReply):
+    collection: CollectionEvidence
+
+
 class PanelReply(SpanRecord):
     tags: tuple[SpanAnnotation, ...] = ()
     unknown_concepts: int = 0
@@ -267,6 +299,7 @@ class PanelReply(SpanRecord):
     placement_version: int | None = None
     reply_version: int | None = None
     harness_version: int | None = None
+    collection: CollectionEvidence | None = None
     tags_returned: int = 0
     dropped_unlocatable: int = 0
     dropped_ambiguous: int = 0
@@ -275,6 +308,28 @@ class PanelReply(SpanRecord):
     dropped_outside_narrative: int = 0
     dropped_outside_candidates: int = 0
     dropped_outside_rejected_candidates: int = 0
+
+    @field_validator("collection", mode="before")
+    @classmethod
+    def _read_collection(cls, value: object) -> CollectionEvidence | None:
+        try:
+            return CollectionEvidence.model_validate(value, strict=True) if value is not None else None
+        except ValidationError:
+            return None
+
+    @property
+    def has_collection_evidence(self) -> bool:
+        return (
+            self.raw_reply is not None
+            and self.collection is not None
+            and self.collection.verifies(self.raw_reply)
+        )
+
+    @property
+    def completion(self) -> bool | None:
+        if self.has_collection_evidence:
+            return self.succeeded
+        return False if self.error == "runner_failed" else None
 
     @property
     def succeeded(self) -> bool:
@@ -512,7 +567,12 @@ def collect_panel(
                     _locator=locator,
                 )
                 result = None
-                if previous is not None and previous.raw_reply is not None:
+                collection = None
+                if (
+                    previous is not None
+                    and previous.raw_reply is not None
+                    and (relocate or previous.has_collection_evidence)
+                ):
                     placement_changed = previous.placement_version != PLACEMENT_VERSION
                     if (
                         relocate
@@ -521,6 +581,7 @@ def collect_panel(
                         or previous.harness_version != HARNESS_VERSION
                     ):
                         result = parse(RunnerReply(previous.raw_reply))
+                        collection = previous.collection
                         # Retry failures already recorded by the old run. A newly
                         # rejected placement is reported as such on this pass.
                         if (
@@ -537,12 +598,17 @@ def collect_panel(
                         )
                     except (ValueError, subprocess.SubprocessError, FileNotFoundError):
                         reply = None
+                    collection = reply.collection if isinstance(reply, CollectedReply) else None
                     result = parse(reply) if reply is not None else PanelReply(
                         error="missing_reply" if relocate else "runner_failed",
                         placement_version=PLACEMENT_VERSION,
                         reply_version=REPLY_VERSION,
                         harness_version=HARNESS_VERSION,
                     )
+                if result.raw_reply is not None:
+                    result = result.model_copy(update={"collection": collection})
+                    if not result.has_collection_evidence:
+                        result = result.model_copy(update={"error": "unverified"})
                 if result.error:
                     LOGGER.warning(
                         "panel reply rejected for %s (%s): %s",
@@ -625,7 +691,7 @@ class LookupCodexRunner:
     timeout: float = 900
     lookup_mode: LookupMode = "mcp"
 
-    def __call__(self, prompt: str, cwd: Path) -> RunnerReply:
+    def __call__(self, prompt: str, cwd: Path) -> CollectedReply:
         argv = [
             "codex",
             "-a",
@@ -679,6 +745,7 @@ class LookupCodexRunner:
         answer = None
         completed_answer = None
         active_turn = False
+        turn_number = 0
         last_type = None
         for line in _run_cli(argv, prompt, cwd, self.timeout).splitlines():
             if not line.strip():
@@ -689,6 +756,7 @@ class LookupCodexRunner:
             last_type = event["type"]
             if last_type in {"turn.started", "turn.failed"}:
                 active_turn = last_type == "turn.started"
+                turn_number += int(active_turn)
                 answer = None
             elif last_type == "turn.completed":
                 if not active_turn:
@@ -709,7 +777,11 @@ class LookupCodexRunner:
                         raise ValueError("invalid Codex panel message")
         if last_type != "turn.completed" or completed_answer is None:
             raise ValueError("Codex panel turn did not complete")
-        return RunnerReply(completed_answer)
+        # The CLI stream identifies turns by order, with no ID on its turn events.
+        completion = CompletedTurn(turn_number=turn_number, answer_sha256=_answer_digest(completed_answer))
+        return CollectedReply(
+            completed_answer, CollectionEvidence(harness_version=HARNESS_VERSION, completion=completion)
+        )
 
 
 @dataclass(frozen=True)
@@ -718,7 +790,7 @@ class LookupClaudeRunner:
     timeout: float = 900
     lookup_mode: LookupMode = "mcp"
 
-    def __call__(self, prompt: str, cwd: Path) -> RunnerReply:
+    def __call__(self, prompt: str, cwd: Path) -> CollectedReply:
         use_mcp = self.lookup_mode == "mcp"
         servers = {"folio": {"command": ENV, "args": _lookup_args(cwd)}} if use_mcp else {}
         argv = [
@@ -746,11 +818,16 @@ class LookupClaudeRunner:
         result = _decode_envelope(_run_cli(argv, prompt, cwd, self.timeout))
         if (
             not isinstance(result, dict)
-            or result.get("is_error", False) is not False
+            or result.get("is_error") is not False
             or not isinstance(result.get("result"), str)
         ):
             raise ValueError("Claude panel turn did not complete")
-        return RunnerReply(result["result"])
+        return CollectedReply(
+            result["result"],
+            CollectionEvidence(
+                harness_version=HARNESS_VERSION, completion=NonErrorResult(is_error=result["is_error"])
+            ),
+        )
 
 
 @contextmanager
