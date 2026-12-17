@@ -1,0 +1,226 @@
+{
+  "cache": {
+    "jobId": "5308c38e-73ff-52d0-9f1c-6d33259dc8de",
+    "normalizedText": "Claim remains. Claim remains.",
+    "job": {
+      "id": "5308c38e-73ff-52d0-9f1c-6d33259dc8de",
+      "status": "completed",
+      "review_set": "Span benchmark · motion",
+      "created_at": "2026-12-17T00:00:00Z",
+      "updated_at": "2026-12-17T00:00:00Z",
+      "input": {
+        "content": "Claim remains. Claim remains.",
+        "format": "plain_text",
+        "filename": "motion.txt",
+        "ontology": "folio"
+      },
+      "result": {
+        "canonical_text": {
+          "full_text": "Claim remains. Claim remains.",
+          "source_format": "plain_text"
+        },
+        "annotations": [
+          {
+            "id": "d8215be5-f036-5d6d-a156-841df6faf96d",
+            "span": {
+              "start": 0,
+              "end": 5,
+              "text": "Claim"
+            },
+            "lineage": [
+              {
+                "stage": "panel_tag",
+                "action": "tagged",
+                "detail": "first",
+                "reasoning": "first original reason",
+                "confidence": 0.9
+              }
+            ],
+            "review_priority": 1,
+            "state": "confirmed",
+            "concepts": [
+              {
+                "folio_iri": "https://example.org/spanbench/claim",
+                "folio_label": "Claim",
+                "folio_definition": "A legal claim.",
+                "folio_examples": [],
+                "folio_alt_labels": [],
+                "concept_text": "Claim",
+                "confidence": 0.9,
+                "source": "first",
+                "state": "confirmed",
+                "sources": [
+                  "first"
+                ],
+                "branches": [],
+                "hierarchy_path": []
+              },
+              {
+                "folio_iri": "https://example.org/spanbench/petition",
+                "folio_label": "Petition",
+                "folio_definition": "A legal claim.",
+                "folio_examples": [],
+                "folio_alt_labels": [],
+                "concept_text": "Claim",
+                "confidence": 0.9,
+                "source": "panel",
+                "state": "backup",
+                "reason": "Backup",
+                "sources": []
+              }
+            ]
+          }
+        ],
+        "properties": [
+          {
+            "id": "07cb0512-e08f-54ad-9d5c-0b9e35ecfea9",
+            "span": {
+              "start": 0,
+              "end": 5,
+              "text": "Claim"
+            },
+            "lineage": [
+              {
+                "stage": "panel_tag",
+                "action": "tagged",
+                "detail": "first",
+                "reasoning": "first original reason",
+                "confidence": 0.9
+              }
+            ],
+            "review_priority": 1,
+            "folio_iri": "https://example.org/spanbench/claims",
+            "folio_label": "Claims",
+            "folio_definition": "A legal claim.",
+            "folio_examples": [],
+            "folio_alt_labels": [],
+            "property_text": "Claim",
+            "confidence": 0.9,
+            "source": "first",
+            "alternates": []
+          }
+        ],
+        "individuals": [
+          {
+            "id": "fbceaf64-d802-5c3c-8367-ca597e31ef41",
+            "span": {
+              "start": 15,
+              "end": 20,
+              "text": "Claim"
+            },
+            "lineage": [
+              {
+                "stage": "panel_tag",
+                "action": "tagged",
+                "detail": "first",
+                "reasoning": "first original reason",
+                "confidence": 0.9
+              }
+            ],
+            "review_priority": 1,
+            "name": "Claim",
+            "mention_text": "Claim",
+            "class_links": [
+              {
+                "annotation_id": null,
+                "folio_iri": "https://example.org/spanbench/person",
+                "folio_label": "Person",
+                "branch": "",
+                "relationship": "instance_of",
+                "confidence": 0.9
+              }
+            ],
+            "confidence": 0.9,
+            "source": "first",
+            "alternates": []
+          }
+        ],
+        "metadata": {
+          "document_id": "motion",
+          "document_type": "motion",
+          "ontology_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "enrich_revision": "0b87d1a2af8be0920c85e6d3f5afae53fa4d0dbb",
+          "span_offset_unit": "utf16",
+          "placement_version": 1,
+          "span_annotations": [
+            {
+              "document_id": "motion",
+              "start": 0,
+              "end": 5,
+              "layer": "class",
+              "concept": "https://example.org/spanbench/claim",
+              "confidence": 0.9,
+              "review_priority": null,
+              "sources": [
+                "first"
+              ],
+              "rejected_candidates": [
+                {
+                  "concept": "https://example.org/spanbench/petition",
+                  "reason": "Backup",
+                  "sources": []
+                }
+              ],
+              "reviewer_verdict": "unreviewed",
+              "final_concept": null,
+              "lineage": [
+                {
+                  "stage": "panel_tag",
+                  "source": "first",
+                  "reason": "first original reason"
+                }
+              ],
+              "text": null
+            },
+            {
+              "document_id": "motion",
+              "start": 0,
+              "end": 5,
+              "layer": "property",
+              "concept": "https://example.org/spanbench/claims",
+              "confidence": 0.9,
+              "review_priority": null,
+              "sources": [
+                "first"
+              ],
+              "rejected_candidates": [],
+              "reviewer_verdict": "unreviewed",
+              "final_concept": null,
+              "lineage": [
+                {
+                  "stage": "panel_tag",
+                  "source": "first",
+                  "reason": "first original reason"
+                }
+              ],
+              "text": null
+            },
+            {
+              "document_id": "motion",
+              "start": 15,
+              "end": 20,
+              "layer": "individual",
+              "concept": "https://example.org/spanbench/person",
+              "confidence": 0.9,
+              "review_priority": null,
+              "sources": [
+                "first"
+              ],
+              "rejected_candidates": [],
+              "reviewer_verdict": "unreviewed",
+              "final_concept": null,
+              "lineage": [
+                {
+                  "stage": "panel_tag",
+                  "source": "first",
+                  "reason": "first original reason"
+                }
+              ],
+              "text": null
+            }
+          ]
+        }
+      }
+    }
+  }
+}

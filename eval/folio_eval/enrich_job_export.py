@@ -15,11 +15,13 @@ from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 from .concept_card import ConceptCard
+from .harness_version import HARNESS_VERSION
 from .panel_merge import PRIORITY
 from .panel_tag import PLACEMENT_VERSION
 from .span_schema import SpanAnnotation, SpanDocument, SpanKey
 
 ENRICH_REVISION = "0b87d1a2af8be0920c85e6d3f5afae53fa4d0dbb"
+REVIEW_SOURCE_KEY = "review_source"
 # Stable fixture timestamps let resumed runs reproduce their job bytes exactly.
 EXPORT_TIMESTAMP = "2026-12-17T00:00:00Z"
 
@@ -30,16 +32,45 @@ def _id(key: object) -> str:
 
 def job_content_id(body: Mapping[str, Any]) -> str:
     """Identify the complete job body before the ID is added."""
-    return _id(hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest())
+    return _id(_job_content_digest(body))
 
 
-def require_current_placement_version(job_id: str, metadata: Mapping[str, object]) -> None:
-    version = metadata.get("placement_version")
-    if type(version) is not int or version != PLACEMENT_VERSION:
-        raise ValueError(
-            f"Job {job_id} requires placement_version {PLACEMENT_VERSION} (found {version!r}). "
-            "Rerun the original panel with --relocate and re-export the review."
-        )
+def _job_content_digest(body: Mapping[str, Any]) -> str:
+    result = body["result"]
+    metadata = result["metadata"]
+    marker = metadata.get(REVIEW_SOURCE_KEY)
+    if isinstance(marker, dict) and "sha256" in marker:
+        # Hash the marker's provenance fields along with the rest of the original job.
+        body = {
+            **body,
+            "result": {
+                **result,
+                "metadata": {
+                    **metadata,
+                    REVIEW_SOURCE_KEY: {key: value for key, value in marker.items() if key != "sha256"},
+                },
+            },
+        }
+    return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+
+
+def _review_source_fields(metadata: Mapping[str, Any]) -> dict[str, object]:
+    return {
+        "placement_version": metadata["placement_version"],
+        "document_id": metadata["document_id"],
+        "reply_completion": metadata.get("reply_completion", {}),
+    }
+
+
+def job_content_marker(job: Mapping[str, Any]) -> dict[str, object]:
+    """Capture the original job content for export with the review snapshot."""
+    body = {key: value for key, value in job.items() if key != "id"}
+    metadata = body["result"]["metadata"]
+    saved = metadata.get(REVIEW_SOURCE_KEY)
+    marker = {"sha256": _job_content_digest(body), **_review_source_fields(metadata)}
+    if isinstance(saved, dict) and "harness_version" in saved:
+        marker["harness_version"] = saved["harness_version"]
+    return marker
 
 
 @contextmanager
@@ -53,8 +84,30 @@ def panel_job_lock(output: Path, *, shared: bool = False) -> Iterator[None]:
         os.close(descriptor)
 
 
-def enrich_tag_id(review_set: str, key: SpanKey) -> str:
-    return _id((review_set, key))
+def enrich_tag_id(review_set: str, key: SpanKey, namespace: str | None = None) -> str:
+    if namespace is None:
+        return _id((review_set, key))  # Historical jobs used only the review set and span key.
+    return _id((namespace, key))
+
+
+def parse_job_cache(raw: bytes, filename: str | Path) -> dict[str, Any]:
+    """Validate the object envelopes shared by panel job readers."""
+    try:
+        payload = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"{filename}: invalid panel job JSON ({exc})") from exc
+    if not isinstance(payload, dict):
+        raise ValueError(f"{filename}: panel job file must contain an object")
+    cache = payload.get("cache")
+    if not isinstance(cache, dict):
+        raise ValueError(f"{filename}: panel job cache must be an object")
+    parent = cache
+    for field in ("job", "result", "metadata"):
+        child = parent.get(field)
+        if not isinstance(child, dict):
+            raise ValueError(f"{filename}: panel job {field} must be an object")
+        parent = child
+    return cache
 
 
 def utf16_offsets(text: str) -> tuple[int, ...]:
@@ -245,7 +298,29 @@ def enrich_job(
             },
         },
     }
-    job_id = job_content_id(job)
+    metadata = job["result"]["metadata"]
+    metadata[REVIEW_SOURCE_KEY] = {
+        **_review_source_fields(metadata),
+        "harness_version": HARNESS_VERSION,
+    }
+    # The provisional IDs are stable placeholders, including in individual links.
+    # Hash the rendered job (including placement metadata) before assigning final IDs,
+    # then hash again to bind the job ID to the completed payload.
+    namespace = job_content_id(job)
+    ids = {
+        enrich_tag_id(review_set, tag.key): enrich_tag_id(review_set, tag.key, namespace)
+        for tag in ordered
+    }
+    for row in (*annotations, *properties, *individuals):
+        row["id"] = ids[str(row["id"])]
+    for individual in job["result"]["individuals"]:
+        for link in individual["class_links"]:
+            if link["annotation_id"] is not None:
+                link["annotation_id"] = ids[link["annotation_id"]]
+    metadata["tag_id_namespace"] = namespace
+    marker = job_content_marker(job)
+    metadata[REVIEW_SOURCE_KEY] = marker
+    job_id = _id(marker["sha256"])
     return {
         "cache": {
             "jobId": job_id,

@@ -12,11 +12,13 @@ from typing import Any
 
 from folio_eval.concept_card import concept_card
 from folio_eval.enrich_job_export import (
+    REVIEW_SOURCE_KEY,
     enrich_job,
     job_content_id,
     panel_job_lock,
-    require_current_placement_version,
+    parse_job_cache,
 )
+from folio_eval.harness_version import require_current_harness_version
 from folio_eval.lookup_labels import ExactLabelLookup
 from folio_eval.panel_merge import merge_panel
 from folio_eval.panel_tag import (
@@ -50,7 +52,7 @@ def _valid_staged_job(staged: Path, job_id: str, document_id: str) -> bool:
         metadata = job["result"]["metadata"]
         if metadata["document_id"] != document_id:
             return False
-        require_current_placement_version(job_id, metadata)
+        require_current_harness_version(job_id, metadata.get(REVIEW_SOURCE_KEY))
         body = {key: value for key, value in job.items() if key != "id"}
         return bool(
             cache["jobId"] == job["id"] == job_id == job_content_id(body)
@@ -60,12 +62,11 @@ def _valid_staged_job(staged: Path, job_id: str, document_id: str) -> bool:
         return False
 
 
-def _rollback_publication(current: Path, predecessors: Sequence[str], *, had_current: bool) -> None:
+def _rollback_publication(current: Path, predecessors: Sequence[str]) -> None:
     jobs = current.parent
     archive = jobs.parent / "superseded"
     (jobs / STAGED_JOB).unlink(missing_ok=True)
-    if not had_current:
-        current.unlink(missing_ok=True)
+    current.unlink(missing_ok=True)
     for name in predecessors:
         original, archived = jobs / name, archive / name
         if not original.exists() and archived.exists():
@@ -74,6 +75,16 @@ def _rollback_publication(current: Path, predecessors: Sequence[str], *, had_cur
     if predecessors:
         fsync_directory(archive)
     (jobs.parent / PUBLICATION_RECORD).unlink(missing_ok=True)
+
+
+def _archive_predecessors(jobs: Path, archive: Path, predecessors: Sequence[str]) -> None:
+    if predecessors:
+        archive.mkdir(exist_ok=True)
+        for name in predecessors:
+            prior = jobs / name
+            if prior.exists():
+                prior.replace(archive / name)
+        fsync_directory(archive)
 
 
 def _recover_publication(output: Path) -> None:
@@ -87,25 +98,28 @@ def _recover_publication(output: Path) -> None:
     predecessors = pending["predecessors"]
     current = jobs / pending["replacement"]
     staged = jobs / STAGED_JOB
-    replacement_visible = current.exists()
-    # A legacy first publication could only record a replacement that was new.
-    had_current = pending.get("had_current", replacement_visible and bool(predecessors))
-    if any((jobs / name).exists() for name in predecessors) or not (
-        replacement_visible or _valid_staged_job(staged, current.stem, pending["document_id"])
+    if current.exists():
+        # Once the replacement is visible, complete the switch. If a sync fails,
+        # leave the record so the next recovery can retry the directory updates.
+        _archive_predecessors(jobs, archive, predecessors)
+        staged.unlink(missing_ok=True)
+        fsync_directory(jobs)
+        fsync_directory(output)
+        record.unlink()
+        return
+    if any((jobs / name).exists() for name in predecessors) or not _valid_staged_job(
+        staged, current.stem, pending["document_id"]
     ):
-        _rollback_publication(current, predecessors, had_current=had_current)
+        _rollback_publication(current, predecessors)
         return
     try:
         if predecessors:
             fsync_directory(archive)
-        if replacement_visible:
-            staged.unlink(missing_ok=True)
-        else:
-            staged.replace(current)
+        staged.replace(current)
         fsync_directory(jobs)
         record.unlink()
     except BaseException:
-        _rollback_publication(current, predecessors, had_current=had_current)
+        _rollback_publication(current, predecessors)
         raise
 
 
@@ -123,8 +137,11 @@ def _publish_job(output: Path, document_id: str, job: dict[str, Any]) -> None:
         for path in sorted(jobs.glob("*.json")):
             if path == current:
                 continue
-            metadata = json.loads(path.read_bytes())["cache"]["job"]["result"]["metadata"]
-            if metadata["document_id"] == document_id:
+            metadata = parse_job_cache(path.read_bytes(), path)["job"]["result"]["metadata"]
+            prior_document_id = metadata.get("document_id")
+            if not isinstance(prior_document_id, str) or not prior_document_id:
+                raise ValueError(f"{path}: panel job metadata must have a document_id")
+            if prior_document_id == document_id:
                 predecessors.append(path.name)
         had_current = current.exists()
         if had_current and not predecessors:
@@ -143,16 +160,14 @@ def _publish_job(output: Path, document_id: str, job: dict[str, Any]) -> None:
             )
             if not had_current:
                 _atomic_write(staged, job)
-            for name in predecessors:
-                (jobs / name).replace(archive / name)
-            if predecessors:
-                fsync_directory(archive)
+            _archive_predecessors(jobs, archive, predecessors)
             if not had_current:
                 staged.replace(current)
             fsync_directory(jobs)
             record.unlink()
         except BaseException:
-            _rollback_publication(current, predecessors, had_current=had_current)
+            if not had_current:
+                _rollback_publication(current, predecessors)
             raise
 
 
@@ -243,10 +258,17 @@ def run_panel(
             relocate=relocate,
         ):
             document = by_id[collected.document_id]
-            votes = {name: reply.tags for name, reply in collected.replies.items()}
+            reply_completion = dict.fromkeys(runners, None) | {
+                name: reply.completion
+                for name, reply in collected.replies.items()
+            }
+            votes = {
+                source: collected.replies[source].tags if succeeded is True else ()
+                for source, succeeded in reply_completion.items()
+            }
             result = merge_panel(votes)
             # A partial merge can produce a review job. Only complete pairs contribute scores.
-            paired = all(reply.succeeded for reply in collected.replies.values())
+            paired = bool(reply_completion) and all(reply_completion.values())
             if paired:
                 complete.add(document.document_id)
                 tp += result.agreement.tp
@@ -255,6 +277,9 @@ def run_panel(
                 merged_tags.extend(result.tags)
                 for source, tags in votes.items():
                     predictions[source].extend(tags)
+            metadata: dict[str, object] = {"reply_completion": reply_completion}
+            if document.family is not None:
+                metadata["family"] = document.family
             job = enrich_job(
                 document,
                 result.tags,
@@ -262,6 +287,7 @@ def run_panel(
                 ontology_sha256=digest,
                 is_class=is_class,
                 review_set=f"Span benchmark · {document.document_id}",
+                additional_metadata=metadata,
             )
             job_id = job["cache"]["jobId"]
             _publish_job(output, document.document_id, job)
@@ -317,7 +343,7 @@ def run_panel(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--documents", type=Path, required=True, help="SpanDocument JSON array")
+    parser.add_argument("--documents", type=Path, required=True, help="SpanDocument JSON array with optional family")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--ontology", type=Path, default=folio_cache_file())
     parser.add_argument("--prompt", type=Path, default=DEFAULT_TEMPLATE)
@@ -339,7 +365,8 @@ def main() -> None:
     parser.add_argument(
         "--relocate",
         action="store_true",
-        help="Rebuild review jobs and reports from stored raw replies using the original inputs",
+        help="Rebuild from stored replies using the original inputs. Replies without collection "
+        "evidence are diagnostic only.",
     )
     args = parser.parse_args()
     documents = TypeAdapter(list[SpanDocument]).validate_json(args.documents.read_bytes())

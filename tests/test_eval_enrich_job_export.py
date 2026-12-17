@@ -1,3 +1,4 @@
+import hashlib
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -5,6 +6,7 @@ from pathlib import Path
 import pytest
 from folio_eval.concept_card import ConceptCard
 from folio_eval.enrich_job_export import enrich_job
+from folio_eval.harness_version import HARNESS_VERSION
 from folio_eval.panel_merge import merge_panel
 from folio_eval.span_schema import RejectedCandidate, SpanAnnotation, SpanDocument
 
@@ -148,3 +150,24 @@ def test_export_job_id_includes_rendered_review_data_and_metadata(monkeypatch):
     updated = build(card)
     assert updated["job"]["result"]["metadata"]["enrich_revision"] == "updated"
     assert updated["jobId"] != original["jobId"]
+
+
+def test_review_source_binds_the_original_job_and_source_completion():
+    completion = {"first": True, "second": False, "third": None}
+    cache = enrich_job(
+        DOC, [], card, ontology_sha256="a" * 64, is_class=lambda _: True,
+        additional_metadata={"reply_completion": completion},
+    )["cache"]
+    job = cache["job"]
+    metadata = job["result"]["metadata"]
+    marker = metadata["review_source"].copy()
+    del metadata["review_source"]["sha256"]
+    del job["id"]
+    assert "job_content" not in cache
+    assert marker == {
+        "sha256": hashlib.sha256(json.dumps(job, sort_keys=True).encode()).hexdigest(),
+        "harness_version": HARNESS_VERSION,
+        "placement_version": metadata["placement_version"],
+        "document_id": DOC.document_id,
+        "reply_completion": completion,
+    }

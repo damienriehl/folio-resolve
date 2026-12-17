@@ -7,7 +7,14 @@ from importlib.util import find_spec
 from pathlib import Path
 
 import pytest
-from folio_eval.panel_tag import collect_panel, parse_panel_reply
+from folio_eval.harness_version import HARNESS_VERSION
+from folio_eval.panel_tag import (
+    CollectedReply,
+    CollectionEvidence,
+    NonErrorResult,
+    collect_panel,
+    parse_panel_reply,
+)
 from folio_eval.span_schema import SpanDocument
 from folio_eval.verifier_collect import RunnerReply
 
@@ -33,6 +40,13 @@ def concept_exists(concept, layer):
     return (concept, layer) == ("class-1", "class")
 
 
+def collected_reply(raw):
+    return CollectedReply(
+        raw,
+        CollectionEvidence(harness_version=HARNESS_VERSION, completion=NonErrorResult(is_error=False)),
+    )
+
+
 class FakeRunner:
     def __init__(self, tag=TAG, stop_after=None):
         self.tag = tag
@@ -45,7 +59,7 @@ class FakeRunner:
             raise InterruptedError
         self.prompts.append(prompt)
         tags = self.tag if isinstance(self.tag, list) else [self.tag]
-        return RunnerReply(json.dumps({"tags": tags}))
+        return collected_reply(json.dumps({"tags": tags}))
 
 
 def collect(documents, first, second, output):
@@ -565,6 +579,7 @@ def test_cli_inline_is_tool_free_and_restricts_tags_and_rejections(
         ("claude", json.dumps({"is_error": [], "result": '{"tags":[]}'})),
         ("claude", json.dumps({"is_error": None, "result": '{"tags":[]}'})),
         ("claude", json.dumps({"is_error": 0, "result": '{"tags":[]}'})),
+        ("claude", json.dumps({"result": '{"tags":[]}'})),
         (
             "codex",
             '{"type":"turn.started"}\n'
@@ -595,7 +610,7 @@ def test_cli_inline_is_tool_free_and_restricts_tags_and_rejections(
     ids=[
         "null-event", "null-item", "non-string-answer", "non-object-response",
         "codex-decoder-recursion", "claude-decoder-recursion", "list-error-flag",
-        "null-error-flag", "numeric-error-flag", "failed-turn-stale-answer",
+        "null-error-flag", "numeric-error-flag", "missing-error-flag", "failed-turn-stale-answer",
         "completed-turn-stale-answer", "message-after-failed-turn",
         "stray-message-before-valid-turn",
     ],
@@ -609,7 +624,7 @@ def test_malformed_provider_envelope_is_retryable(tmp_path, monkeypatch, provide
         '{"type": "turn.started"}\n'
         + json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": answer}})
         + '\n{"type": "turn.completed"}'
-        if provider == "codex" else json.dumps({"result": answer})
+        if provider == "codex" else json.dumps({"is_error": False, "result": answer})
     )
     envelopes = iter([malformed, valid])
     monkeypatch.setattr(panel, "_run_cli", lambda *_: next(envelopes))
@@ -624,10 +639,126 @@ def test_malformed_provider_envelope_is_retryable(tmp_path, monkeypatch, provide
     assert len(good.prompts) == 1
 
 
+@pytest.mark.parametrize("evidence", ["missing", "old-version", "wrong-answer"])
+@pytest.mark.parametrize("relocate_first", [False, True])
+def test_legacy_failed_turn_cannot_produce_review_gold(
+    ontology_file, tmp_path, monkeypatch, evidence, relocate_first
+):
+    from folio_eval import panel_tag
+    from folio_eval.verdict_check import review_export_annotations
+    from run_panel_tag import run_panel
+
+    doc = document(text="Claim")
+    claim = "https://folio.openlegalstandard.org/Rclaim"
+    claim_answer = json.dumps({"tags": [{**TAG, "concept": claim}]})
+    empty_answer = '{"tags":[]}'
+    calls = []
+
+    def stream(final_answer):
+        def message(answer):
+            return {"type": "item.completed", "item": {"type": "agent_message", "text": answer}}
+        events = [
+            {"type": "turn.started"}, message(claim_answer), {"type": "turn.failed"},
+            {"type": "turn.started"},
+        ]
+        if final_answer is not None:
+            events.append(message(final_answer))
+        events.append({"type": "turn.completed"})
+        return "\n".join(map(json.dumps, events))
+
+    def provider(argv, *_):
+        calls.append(argv[0])
+        if argv[0] == "codex":
+            return stream(empty_answer)
+        return json.dumps({"is_error": False, "result": claim_answer})
+
+    monkeypatch.setattr(panel_tag, "_run_cli", provider)
+    output = tmp_path / "out"
+    runners = {"claude": panel_tag.LookupClaudeRunner("fake"), "codex": panel_tag.LookupCodexRunner("fake")}
+
+    def run(*, relocate=False):
+        run_panel(
+            [doc], runners, ontology=ontology_file, template=TEMPLATE, output=output,
+            model_identities=dict.fromkeys(runners, "fake"), passage_gold={}, relocate=relocate,
+        )
+        report = json.loads((output / "panel-report.json").read_text())["documents"][doc.document_id]
+        job_path = output / "jobs" / f"{report['job_id']}.json"
+        return report, json.loads(job_path.read_text())["cache"]["job"]["result"]
+
+    def review_snapshots(report, result):
+        (annotation,) = result["annotations"]
+        primary, *backups = annotation["concepts"]
+        export = {
+            "job_id": report["job_id"], "document_id": doc.document_id,
+            "tags": [{
+                "job_id": report["job_id"], "document_id": doc.document_id,
+                "tag_id": annotation["id"], "layer": "class",
+                "span": annotation["span"], "final_concept_iri": claim,
+                "reviewer_verdict": "confirmed",
+                "original_record": {"primary": primary, "backups": backups},
+            }],
+        }
+        return export, {**export, "job_content": result["metadata"]["review_source"]}
+
+    run()
+    (checkpoint,) = (output / "checkpoints").glob("*.json")
+    saved = json.loads(checkpoint.read_text())
+    codex = saved["replies"]["codex"]
+    assert codex["raw_reply"] == empty_answer
+    assert codex["collection"]["harness_version"] == HARNESS_VERSION
+    assert codex["collection"]["completion"]["turn_number"] == 2
+    assert saved["replies"]["claude"]["collection"] == {
+        "harness_version": HARNESS_VERSION,
+        "completion": {"kind": "single_object", "is_error": False},
+    }
+    # The reviewed old adapter saved the last message from this failed/empty-turn stream.
+    monkeypatch.setattr(panel_tag, "_run_cli", lambda *_: stream(None))
+    with pytest.raises(ValueError, match="no answer"):
+        runners["codex"](TEMPLATE, tmp_path)
+    monkeypatch.setattr(panel_tag, "_run_cli", provider)
+    codex["raw_reply"] = claim_answer
+    if evidence == "missing":
+        codex.pop("collection", None)
+        codex["harness_version"] = 1
+    elif evidence == "old-version":
+        codex["collection"]["harness_version"] = 1
+        codex["raw_reply"] = empty_answer
+    checkpoint.write_text(json.dumps(saved))
+
+    if relocate_first:
+        report, result = run(relocate=True)
+        assert calls == ["claude", "codex"]
+        assert report["replies"]["codex"]["error"] == "unverified"
+        assert not report["replies"]["codex"]["succeeded"]
+        assert report["agreement"] is None
+        marker = result["metadata"]["review_source"]
+        assert marker["reply_completion"] == {"claude": True, "codex": None}
+        assert report["replies"]["codex"]["tag_count"] == int(evidence != "old-version")
+        for snapshot in review_snapshots(report, result):
+            with pytest.raises(ValueError, match=r"incomplete panel job.*codex"):
+                review_export_annotations(
+                    snapshot, output / "jobs", {doc.document_id: doc},
+                    result["metadata"]["ontology_sha256"],
+                )
+
+    report, result = run()
+    assert calls == ["claude", "codex", "codex"]
+    assert result["metadata"]["review_source"]["reply_completion"] == {"claude": True, "codex": True}
+    assert report["replies"]["codex"]["tag_count"] == 0
+    for snapshot in review_snapshots(report, result):
+        (annotation,) = review_export_annotations(
+            snapshot, output / "jobs", {doc.document_id: doc},
+            result["metadata"]["ontology_sha256"],
+        )
+        assert annotation.final_concept == claim
+    assert run(relocate=True) == (report, result)
+    assert calls == ["claude", "codex", "codex"]
+
+
 def test_reported_error_with_zero_tags_retries_only_failed_source(tmp_path):
     raw = '{"tags":[],"error":"FOLIO lookup was blocked: interactive approval is unavailable in exec mode."}'
     good = FakeRunner()
-    failed, = collect([document()], good, lambda *_: RunnerReply(raw), tmp_path / "out")
+    failed, = collect([document()], good, lambda *_: collected_reply(raw), tmp_path / "out")
     reply = failed.replies["second"]
     assert not reply.succeeded and reply.error == "reported_error"
     assert reply.raw_reply == raw
@@ -638,6 +769,55 @@ def test_reported_error_with_zero_tags_retries_only_failed_source(tmp_path):
     assert len(good.prompts) == len(empty.prompts) == 1
     assert resumed.replies["second"].succeeded
     assert not resumed.replies["second"].tags
+
+
+def test_reported_error_with_a_claim_keeps_checkpoint_but_excludes_vote(ontology_file, tmp_path):
+    from run_panel_tag import run_panel
+
+    claim = {**TAG, "concept": "https://folio.openlegalstandard.org/Rclaim"}
+    raw = json.dumps({"tags": [claim], "error": "lookup stopped after first tag"})
+    empty = FakeRunner([])
+    output = tmp_path / "panel"
+
+    def run(peer, *, relocate=False):
+        run_panel(
+            [document(text="Claim")], {"a": empty, "b": peer},
+            ontology=ontology_file, template=TEMPLATE, output=output,
+            model_identities={"a": "fake", "b": "fake"}, passage_gold={},
+            relocate=relocate,
+        )
+        report = json.loads((output / "panel-report.json").read_text())["documents"]["doc-0"]
+        job = json.loads((output / "jobs" / f"{report['job_id']}.json").read_text())
+        return report, job["cache"]["job"]["result"]
+
+    report, result = run(lambda *_: collected_reply(raw))
+    assert report["agreement"] is None
+    assert report["replies"]["b"]["error"] == "reported_error"
+    assert result["metadata"]["review_source"]["reply_completion"] == {"a": True, "b": False}
+    assert result["annotations"] == result["metadata"]["span_annotations"] == []
+    (checkpoint,) = (output / "checkpoints").glob("*.json")
+    saved = json.loads(checkpoint.read_bytes())
+    assert saved["replies"]["b"]["raw_reply"] == raw
+    assert [row["text"] for row in saved["replies"]["b"]["tags"]] == ["Claim"]
+
+    # Exercise parser migration separately from the provider completion check.
+    saved["replies"]["b"].pop("reply_version", None)
+    saved["replies"]["b"]["error"] = None
+    checkpoint.write_text(json.dumps(saved))
+    relocated, _ = run(lambda *_: pytest.fail("relocate called a runner"), relocate=True)
+    assert relocated == report
+    saved = json.loads(checkpoint.read_bytes())
+    # Current stage markers alone cannot make a reply from an old harness reusable.
+    saved["replies"]["b"].pop("harness_version", None)
+    saved["replies"]["b"]["error"] = None
+    saved["replies"]["a"].pop("reply_version", None)
+    checkpoint.write_text(json.dumps(saved))
+    corrected = FakeRunner(claim)
+    report, result = run(corrected)
+    assert len(empty.prompts) == len(corrected.prompts) == 1
+    assert report["agreement"]["fn"] == 1
+    assert result["metadata"]["review_source"]["reply_completion"] == {"a": True, "b": True}
+    assert [row["text"] for row in result["metadata"]["span_annotations"]] == ["Claim"]
 
 
 def test_all_unlocatable_vote_retries_only_that_source_and_reports_partial_coverage(
@@ -800,19 +980,73 @@ def test_failed_first_job_sync_leaves_no_visible_job(tmp_path, monkeypatch):
     assert not list(jobs.glob("*.json"))
 
 
+@pytest.mark.parametrize("sync_failure", ["jobs", "superseded"])
+def test_recovery_archives_predecessor_of_already_visible_replacement(tmp_path, monkeypatch, sync_failure):
+    import run_panel_tag as panel
+
+    jobs = tmp_path / "jobs"
+    jobs.mkdir()
+    archive = tmp_path / "superseded"
+    archive.mkdir()
+    current = jobs / "replacement.json"
+    prior = jobs / "prior.json"
+    current.write_text("replacement")
+    prior.write_text("predecessor")
+    record = tmp_path / panel.PUBLICATION_RECORD
+    record.write_text(json.dumps({
+        "replacement": current.name,
+        "document_id": "doc-0",
+        "predecessors": [prior.name],
+    }))
+    original_sync = panel.fsync_directory
+
+    def fail_sync(directory):
+        if directory.name == sync_failure:
+            raise OSError("injected directory sync failure")
+        original_sync(directory)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(panel, "fsync_directory", fail_sync)
+        with pytest.raises(OSError, match="injected directory sync failure"):
+            panel._recover_publication(tmp_path)
+    assert record.is_file()
+    assert list(jobs.glob("*.json")) == [current]
+    assert (archive / prior.name).read_text() == "predecessor"
+    panel._recover_publication(tmp_path)
+    assert not record.exists()
+    assert list(jobs.glob("*.json")) == [current]
+    assert current.read_text() == "replacement"
+    assert (archive / prior.name).read_text() == "predecessor"
+
+
+def test_publisher_names_malformed_predecessor(tmp_path):
+    import run_panel_tag as panel
+
+    jobs = tmp_path / "jobs"
+    jobs.mkdir()
+    broken = jobs / "bad.json"
+    broken.write_text(json.dumps({"cache": {"job": {"result": []}}}))
+    job = {"cache": {"jobId": "replacement"}}
+    with pytest.raises(ValueError, match=rf"{broken.name}.*result.*object"):
+        panel._publish_job(tmp_path, "doc-0", job)
+    assert list(jobs.iterdir()) == [broken]
+
+
 @pytest.mark.parametrize(
     ("has_prior", "damage", "finish"),
     [
         (True, "", True), (True, "invalid", False), (True, "missing", False), (False, "", True),
-        (False, "after-rename", False), (True, "after-rename", False),
-        (True, "preexisting", False),
-        (False, "legacy-after-rename", False),
+        (False, "after-rename", True), (True, "after-rename", True),
+        (True, "preexisting", True),
+        (False, "legacy-after-rename", True),
+        (True, "legacy-after-rename", True),
     ],
     ids=[
         "finish-replacement", "restore-on-invalid-stage", "restore-on-missing-stage", "finish-first",
-        "restore-first-on-recovery-sync-failure", "restore-prior-on-recovery-sync-failure",
+        "retry-first-on-recovery-sync-failure", "retry-replacement-on-recovery-sync-failure",
         "keep-preexisting-replacement-on-recovery-sync-failure",
-        "remove-legacy-first-replacement-on-recovery-sync-failure",
+        "retry-legacy-first-replacement-on-recovery-sync-failure",
+        "retry-legacy-replacement-on-recovery-sync-failure",
     ],
 )
 def test_panel_startup_recovers_interrupted_publication(
@@ -924,21 +1158,18 @@ panel._publish_job(output, "doc-0", job)
             fault.setattr(panel, "fsync_directory", fail_sync)
             with pytest.raises(OSError, match="injected recovery sync failure"):
                 restart()
-        assert {path.name for path in jobs.glob("*.json")} == (
-            ({prior_name} if has_prior else set()) | ({new_name} if damage == "preexisting" else set())
-        )
+        assert {path.name for path in jobs.glob("*.json")} == {new_name}
+        assert json.loads((jobs / new_name).read_bytes()) == replacement
         if has_prior:
-            assert json.loads((jobs / prior_name).read_bytes()) == prior
-        if damage == "preexisting":
-            assert json.loads((jobs / new_name).read_bytes()) == replacement
-        assert not (archive / prior_name).exists()
-        assert not (tmp_path / panel.PUBLICATION_RECORD).exists()
+            assert json.loads((archive / prior_name).read_bytes()) == prior
+        else:
+            assert not (archive / prior_name).exists()
+        assert (tmp_path / panel.PUBLICATION_RECORD).is_file()
         assert not (jobs / panel.STAGED_JOB).exists()
-        panel._publish_job(tmp_path, doc.document_id, replacement)
-        finish = True
 
     for _ in range(2):
         restart()
+        assert not (tmp_path / panel.PUBLICATION_RECORD).exists()
         (current,) = jobs.glob("*.json")
         assert current.name == (new_name if finish else prior_name)
         assert json.loads(current.read_bytes()) == (replacement if finish else prior)
@@ -1046,8 +1277,11 @@ def test_relocate_checkpoint_written_by_730cfed_with_inline_candidates(ontology_
     report = json.loads(first_report)
     assert report["coverage"] == {"complete": 0, "total": 1}
     replies = report["documents"]["doc-0"]["replies"]
-    assert replies["a"]["located"] == 1 and replies["a"]["succeeded"]
+    assert replies["a"]["located"] == 1 and not replies["a"]["succeeded"]
     assert replies["b"]["located"] == 0 and not replies["b"]["succeeded"]
+    assert {reply["error"] for reply in replies.values()} == {"unverified"}
+    metadata = json.loads(first_job)["cache"]["job"]["result"]["metadata"]
+    assert metadata["review_source"]["reply_completion"] == {"a": None, "b": None}
     before = json.loads(fixture.read_bytes())["replies"]
     after = json.loads(path.read_bytes())["replies"]
     assert {name: reply["raw_reply"] for name, reply in before.items()} == {
@@ -1085,22 +1319,24 @@ def test_resume_older_checkpoint_reuses_verified_original_prompt_and_table(
     path.write_text(json.dumps(snapshot))
     claim = {**TAG, "concept": "https://folio.openlegalstandard.org/Rclaim"}
     section = {**TAG, "concept": "https://folio.openlegalstandard.org/Rsection", "quote": "§ 12"}
-    retry = FakeRunner([claim, section])
-    no_retry = FakeRunner(stop_after=0)
+    inline_retry = FakeRunner([claim, section] if inline_failed else claim)
+    mcp_retry = FakeRunner(claim if inline_failed else [claim, section])
     run_panel(
-        [doc], {"a": retry if inline_failed else no_retry, "b": no_retry if inline_failed else retry},
+        [doc], {"a": inline_retry, "b": mcp_retry},
         ontology=ontology_file, template=TEMPLATE, output=tmp_path,
         model_identities={"a": "fake", "b": "fake"}, passage_gold={}, lookup_modes={"a": "inline"},
     )
-    (prompt,) = retry.prompts
+    (inline_prompt,) = inline_retry.prompts
+    (mcp_prompt,) = mcp_retry.prompts
     after = json.loads(path.read_text())
     assert after["fingerprint"] == snapshot["fingerprint"]
+    assert "| https://folio.openlegalstandard.org/Rclaim | Claim |" in inline_prompt
+    assert "| https://folio.openlegalstandard.org/Rsection |" not in inline_prompt
+    assert "| IRI |" not in mcp_prompt
+    assert all(reply["collection"]["harness_version"] == HARNESS_VERSION for reply in after["replies"].values())
     if inline_failed:
-        assert "| https://folio.openlegalstandard.org/Rclaim | Claim |" in prompt
-        assert "| https://folio.openlegalstandard.org/Rsection |" not in prompt
         assert after["replies"]["a"]["dropped_outside_candidates"] == 1
     else:
-        assert "| IRI |" not in prompt
         assert len(after["replies"]["b"]["tags"]) == 2
 
 
@@ -1185,6 +1421,49 @@ def test_fake_panel_end_to_end_writes_jobs_and_definition_split(ontology_file, t
     assert report["passage_strict"]["merged"]["by_definition"]["no_definition"]["fn"] == 1
 
 
+def test_panel_job_completion_distinguishes_failed_replies_from_zero_tags(owl_file, tmp_path, monkeypatch):
+    import run_panel_tag as panel
+    from run_review_plan import build_review_plan
+
+    monkeypatch.setattr(panel, "load_snapshot", lambda _: (None, HASH))
+    prompts = []
+
+    def run(prompt, cwd):
+        prompts.append(prompt)
+        assert "family" not in prompt and "filing" not in prompt
+        if "doc-0" in prompt:
+            return collected_reply('{"tags": [], "error": "unavailable"}')
+        return FakeRunner([])(prompt, cwd)
+
+    failed = SpanDocument(document_id="doc-0", document_type="brief", text="Claim", family="filing")
+    output = tmp_path / "panel"
+    panel.run_panel(
+        [failed, document(1, "Claim")],
+        {"a": run, "b": run},
+        ontology=owl_file,
+        template=TEMPLATE,
+        output=output,
+        model_identities={"a": "fake", "b": "fake"},
+        passage_gold={},
+    )
+    assert len(prompts) == 4
+    plan = build_review_plan(output, budget=10)
+    failed_stats = plan["documents"]["doc-0"]
+    empty_stats = plan["documents"]["doc-1"]
+    assert failed_stats["tag_counts"] == empty_stats["tag_counts"] == {
+        "agreed": 0, "single_source": 0, "disagreement": 0,
+    }
+    assert failed_stats["family"] == "filing"
+    assert empty_stats["family"] == "doc-1"
+    assert failed_stats["reply_completion"] == {"a": False, "b": False}
+    assert empty_stats["reply_completion"] == {"a": True, "b": True}
+    assert plan["incomplete"] == ["doc-0"]
+    assert plan["review_queue"] == []
+    for path in (output / "jobs").glob("*.json"):
+        marker = json.loads(path.read_bytes())["cache"]["job"]["result"]["metadata"]["review_source"]
+        assert marker["reply_completion"] == plan["documents"][marker["document_id"]]["reply_completion"]
+
+
 @pytest.mark.parametrize(
     ("raw_reply", "error"),
     [
@@ -1218,7 +1497,7 @@ def test_invalid_reply_retries_only_failed_source_and_excludes_incomplete_pair(
 
     def failed_first(prompt, cwd):
         if "doc-0" in prompt:
-            return RunnerReply(raw_reply)
+            return collected_reply(raw_reply)
         return FakeRunner(voted)(prompt, cwd)
 
     report = run(failed_first)
@@ -1228,6 +1507,9 @@ def test_invalid_reply_retries_only_failed_source_and_excludes_incomplete_pair(
     replies = report["documents"]["doc-0"]["replies"]
     assert not replies["b"]["succeeded"] and replies["b"]["error"] == error
     assert replies["a"]["succeeded"] and replies["a"]["located"] == 1
+    job_id = report["documents"]["doc-0"]["job_id"]
+    job = json.loads((output / "jobs" / f"{job_id}.json").read_text())["cache"]["job"]
+    assert job["result"]["metadata"]["reply_completion"] == {"a": True, "b": False}
     assert any(
         json.loads(path.read_text())["replies"]["b"]["raw_reply"] == raw_reply
         for path in (output / "checkpoints").glob("*.json")
@@ -1357,6 +1639,10 @@ def test_success_is_checkpointed_before_the_other_runner_is_interrupted(tmp_path
     output = tmp_path / "out"
     with pytest.raises(InterruptedError):
         collect(docs, first, FakeRunner(stop_after=0), output)
+    (checkpoint,) = output.glob("*.json")
+    saved = json.loads(checkpoint.read_text())["replies"]
+    assert saved["first"]["collection"]["harness_version"] == HARNESS_VERSION
+    assert "second" not in saved
     replacement = FakeRunner()
     (resumed,) = collect(docs, first, replacement, output)
     assert len(first.prompts) == len(replacement.prompts) == 1

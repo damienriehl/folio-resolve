@@ -22,6 +22,8 @@ class SpanDocument(SpanRecord):
     document_id: Nonempty
     document_type: Nonempty
     text: str
+    # Keep review-planning metadata out of serialized prompts and fingerprints.
+    family: Nonempty | None = Field(default=None, exclude=True)
 
 
 class RejectedCandidate(SpanRecord):
@@ -69,6 +71,10 @@ class SpanAnnotation(SpanRecord):
     @property
     def key(self) -> SpanKey:
         return (self.document_id, self.start, self.end, self.layer, self.concept)
+
+    @property
+    def panel_agreed(self) -> bool:
+        return len(set(self.sources)) >= 2
 
     def quoted_text(self, document: SpanDocument) -> str:
         if self.document_id != document.document_id:

@@ -10,7 +10,7 @@ from folio_eval.concept_card import concept_card
 from folio_eval.panel_tag import LookupClaudeRunner, LookupCodexRunner, lookup_workspace
 from folio_eval.resolve_labels import folio_cache_file
 from folio_eval.span_ontology import load_snapshot
-from folio_eval.span_schema import SpanDocument
+from folio_eval.span_schema import LAYERS, SpanDocument
 from folio_eval.verdict_check import (
     check_verdicts,
     load_review_exports,
@@ -30,7 +30,11 @@ def main() -> None:
         help="Folio-enrich review exports bound to original panel jobs",
     )
     parser.add_argument(
-        "--panel-jobs", type=Path, help="Original panel jobs for native review exports"
+        "--panel-jobs", type=Path, help="Current panel jobs directory for native review exports"
+    )
+    parser.add_argument(
+        "--layers", choices=LAYERS, nargs="+", default=LAYERS,
+        help="Layers to check. Use class alone for exports without non-class original candidates.",
     )
     parser.add_argument("--ontology", type=Path, default=folio_cache_file())
     parser.add_argument("--output", type=Path, required=True)
@@ -50,7 +54,9 @@ def main() -> None:
         graph, digest = load_snapshot(cwd / "FOLIO.owl")
         lookup = partial(concept_card, graph)
         try:
-            verdicts = load_review_exports(args.verdicts, args.panel_jobs, by_id, digest)
+            verdicts = load_review_exports(
+                args.verdicts, args.panel_jobs, by_id, digest, layers=args.layers,
+            )
         except ValueError as exc:
             parser.error(str(exc))
 
