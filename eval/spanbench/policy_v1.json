@@ -1,0 +1,26 @@
+{
+  "repeated_mentions": {
+    "status": "proposed",
+    "rule": "Tag every occurrence of a qualifying mention, with context that identifies the occurrence."
+  },
+  "defined_terms": {
+    "status": "proposed",
+    "rule": "Tag defined terms only where the document defines them."
+  },
+  "billing_activities": {
+    "status": "proposed",
+    "rule": "Tag the activity on every billing entry."
+  },
+  "billing_structured_fields": {
+    "status": "proposed",
+    "rule": "Tag both the task code and the role when they appear in billing structured fields."
+  },
+  "citations": {
+    "status": "proposed",
+    "rule": "Tag citations as individuals whose class is Citation to Statutes or the matching FOLIO citation class."
+  },
+  "generic_nouns": {
+    "status": "proposed",
+    "rule": "Tag generic nouns whenever they are used in their legal sense."
+  }
+}

@@ -6,7 +6,7 @@ from collections import Counter, defaultdict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from .span_ontology import ontology_entry, tagged_alt_labels
 
@@ -40,6 +40,10 @@ class ConceptCard:
     translations: tuple[tuple[str, str], ...]
     cross_references: tuple[str, ...]
     parent_path: tuple[str, ...]
+    domain_iris: tuple[str, ...] = ()
+    range_iris: tuple[str, ...] = ()
+    inverse_of_iri: str | None = None
+    inverse_of_label: str | None = None
 
     @property
     def has_definition(self) -> bool:
@@ -168,6 +172,8 @@ def _card(
         )
     )
     other_labels = {label for _, label in translations} | {_clean(cls.hidden_label) if cls else ""}
+    prop = cast("OWLObjectProperty", entry) if cls is None else None
+    inverse = prop.inverse_of if prop is not None else None
     return ConceptCard(
         iri=entry.iri,
         preferred_label=_clean(entry.preferred_label) or _clean(entry.label) or entry.iri,
@@ -180,6 +186,10 @@ def _card(
         translations=translations,
         cross_references=_ordered_text([*cls.see_also, cls.is_defined_by or ""]) if cls else (),
         parent_path=tuple(_entry_label(graph, parent) for parent in path),
+        domain_iris=tuple(sorted(set(prop.domain))) if prop is not None else (),
+        range_iris=tuple(sorted(set(prop.range))) if prop is not None else (),
+        inverse_of_iri=inverse,
+        inverse_of_label=_entry_label(graph, inverse) if inverse is not None else None,
     )
 
 

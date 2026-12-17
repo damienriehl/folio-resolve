@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from folio_eval.concept_card import concept_card
 from folio_eval.enrich_job_export import (
@@ -20,7 +21,7 @@ from folio_eval.enrich_job_export import (
 )
 from folio_eval.harness_version import require_current_harness_version
 from folio_eval.lookup_labels import ExactLabelLookup
-from folio_eval.panel_merge import merge_panel
+from folio_eval.panel_merge import merge_panel, tag_counts_by_layer
 from folio_eval.panel_tag import (
     INLINE_CANDIDATE_LIMIT,
     LookupClaudeRunner,
@@ -34,15 +35,52 @@ from folio_eval.panel_tag import (
 )
 from folio_eval.resolve_labels import folio_cache_file
 from folio_eval.span_ontology import has_definition, load_snapshot
-from folio_eval.span_schema import Layer, SpanAnnotation, SpanDocument
+from folio_eval.span_schema import Layer, Nonempty, SpanAnnotation, SpanDocument, SpanRecord
 from folio_eval.span_score import Counts, score_passage_report
 from folio_eval.synthetic_checkpoint import _atomic_write, fsync_directory
 from folio_eval.verifier_collect import Runner
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 DEFAULT_TEMPLATE = Path(__file__).parent / "spanbench/h0/prompt_template_v2.md"
+DEFAULT_POLICY = Path(__file__).parent / "spanbench/policy_v1.json"
+POLICY_KEYS = (
+    "repeated_mentions", "defined_terms", "billing_activities",
+    "billing_structured_fields", "citations", "generic_nouns",
+)
 PUBLICATION_RECORD = ".job-publication.json"
 STAGED_JOB = ".staged-job.tmp"
+
+
+class TaggingPolicyError(ValueError):
+    pass
+
+
+class _PolicyRule(SpanRecord):
+    status: Literal["proposed", "approved"]
+    rule: Nonempty
+
+
+def _render_policy(template: str, allow_proposed: bool) -> tuple[str, str | None]:
+    marker = "{tagging_policy}"
+    if marker not in template:
+        return template, None
+    if template.count(marker) != 1:
+        raise TaggingPolicyError("the v3 prompt requires exactly one tagging policy placeholder")
+    try:
+        raw = DEFAULT_POLICY.read_bytes()
+        policy = TypeAdapter(dict[str, _PolicyRule]).validate_json(raw)
+    except (OSError, ValidationError) as exc:
+        raise TaggingPolicyError(f"invalid tagging policy: {exc}") from exc
+    if policy.keys() != set(POLICY_KEYS):
+        raise TaggingPolicyError("the tagging policy must contain all six policy keys")
+    proposed = [key for key in POLICY_KEYS if policy[key].status == "proposed"]
+    if proposed and not allow_proposed:
+        raise TaggingPolicyError(
+            f"proposed tagging policy rules: {', '.join(proposed)}. "
+            "Approve these rules or pass --allow-proposed-policy."
+        )
+    block = "\n".join(f"{key}: {policy[key].rule}" for key in POLICY_KEYS)
+    return template.replace(marker, block), hashlib.sha256(raw).hexdigest()
 
 
 def _valid_staged_job(staged: Path, job_id: str, document_id: str) -> bool:
@@ -183,7 +221,10 @@ def run_panel(
     narrative_sources: NarrativeSources | None = None,
     lookup_modes: Mapping[str, LookupMode] | None = None,
     relocate: bool = False,
+    allow_proposed_policy: bool = False,
 ) -> None:
+    template, policy_sha256 = _render_policy(template, allow_proposed_policy)
+    policy_metadata = {"policy_sha256": policy_sha256} if policy_sha256 is not None else {}
     by_id = {doc.document_id: doc for doc in documents}
     if len(by_id) != len(documents):
         raise ValueError("duplicate document IDs")
@@ -256,6 +297,7 @@ def run_panel(
             candidate_lookup=candidate_lookup,
             legacy_candidate_lookups=legacy_candidate_lookups,
             relocate=relocate,
+            policy_sha256=policy_sha256,
         ):
             document = by_id[collected.document_id]
             reply_completion = dict.fromkeys(runners, None) | {
@@ -277,7 +319,7 @@ def run_panel(
                 merged_tags.extend(result.tags)
                 for source, tags in votes.items():
                     predictions[source].extend(tags)
-            metadata: dict[str, object] = {"reply_completion": reply_completion}
+            metadata: dict[str, object] = {"reply_completion": reply_completion, **policy_metadata}
             if document.family is not None:
                 metadata["family"] = document.family
             job = enrich_job(
@@ -308,16 +350,19 @@ def run_panel(
                 }
             per_document[document.document_id] = {
                 "agreement": result.agreement.to_json() if paired else None,
+                "tag_counts_by_layer": tag_counts_by_layer(result.tags),
                 "replies": replies,
                 "job_id": job_id,
             }
         scored_gold = {key: passage_gold[key] for key in passage_gold.keys() & complete}
         report = {
+            **policy_metadata,
             "ontology_sha256": digest,
             "models": model_identities,
             "lookup_modes": modes,
             "residual_risks": residual_risks,
             "agreement": Counts(tp, fp, fn).to_json(),
+            "tag_counts_by_layer": tag_counts_by_layer(merged_tags),
             "coverage": {"complete": len(complete), "total": len(documents)},
             "tag_counts_by_source": tag_counts_by_source,
             "location_coverage_by_source": {
@@ -347,6 +392,10 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--ontology", type=Path, default=folio_cache_file())
     parser.add_argument("--prompt", type=Path, default=DEFAULT_TEMPLATE)
+    parser.add_argument(
+        "--allow-proposed-policy", action="store_true",
+        help="Allow v3 collection with proposed tagging policy rules",
+    )
     parser.add_argument("--passage-gold", type=Path, help="Document IDs to benchmark concept sets")
     parser.add_argument(
         "--sources",
@@ -382,29 +431,33 @@ def main() -> None:
         if args.sources
         else None
     )
-    run_panel(
-        documents,
-        {
-            "claude": (
-                LookupClaudeRunner(args.claude_model, lookup_mode="inline")
-                if args.claude_lookup == "inline"
-                else LookupClaudeRunner(args.claude_model)
-            ),
-            "codex": (
-                LookupCodexRunner(args.codex_model, lookup_mode="inline")
-                if args.codex_lookup == "inline"
-                else LookupCodexRunner(args.codex_model)
-            ),
-        },
-        ontology=args.ontology,
-        template=args.prompt.read_text(encoding="utf-8"),
-        output=args.output,
-        model_identities={"claude": args.claude_model, "codex": args.codex_model},
-        passage_gold=gold,
-        narrative_sources=sources,
-        lookup_modes={"claude": args.claude_lookup, "codex": args.codex_lookup},
-        relocate=args.relocate,
-    )
+    try:
+        run_panel(
+            documents,
+            {
+                "claude": (
+                    LookupClaudeRunner(args.claude_model, lookup_mode="inline")
+                    if args.claude_lookup == "inline"
+                    else LookupClaudeRunner(args.claude_model)
+                ),
+                "codex": (
+                    LookupCodexRunner(args.codex_model, lookup_mode="inline")
+                    if args.codex_lookup == "inline"
+                    else LookupCodexRunner(args.codex_model)
+                ),
+            },
+            ontology=args.ontology,
+            template=args.prompt.read_text(encoding="utf-8"),
+            output=args.output,
+            model_identities={"claude": args.claude_model, "codex": args.codex_model},
+            passage_gold=gold,
+            narrative_sources=sources,
+            lookup_modes={"claude": args.claude_lookup, "codex": args.codex_lookup},
+            relocate=args.relocate,
+            allow_proposed_policy=args.allow_proposed_policy,
+        )
+    except TaggingPolicyError as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":

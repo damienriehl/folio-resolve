@@ -1519,3 +1519,63 @@ def test_astral_before_span_round_trips_through_review_offsets(tmp_path):
     span["start"] = 1  # Inside the astral character.
     with pytest.raises(ValueError):
         review_export_annotations(export, tmp_path / "jobs", {doc.document_id: doc}, HASH)
+
+
+@pytest.mark.parametrize("promote_class", [True, False])
+def test_native_all_layer_review_imports_property_and_nullable_class_swaps(tmp_path, promote_class):
+    from folio_eval.span_score import score_spans
+
+    base = "https://example.org/"
+    primary = None if promote_class else base + "person"
+    backup = base + "person" if promote_class else None
+    cls = tag(concept=base + "claim", action="unreviewed", agreed=True)
+    prop = tag(concept=base + "filed", action="unreviewed").model_copy(update={
+        "layer": "property",
+        "rejected_candidates": (RejectedCandidate(concept=base + "submitted", reason="Preferred."),),
+    })
+    individual = tag(concept=base + "person", action="unreviewed").model_copy(update={
+        "layer": "individual", "concept": primary,
+        "rejected_candidates": (RejectedCandidate(concept=backup, reason="Alternative."),),
+    })
+    job = completed_panel_job(DOC, [cls, prop, individual], card, ontology_sha256=HASH, is_class=lambda _: True)
+    export = native_export(DOC, job)
+    result = job["cache"]["job"]["result"]
+    for layer, collection in (("property", "properties"), ("individual", "individuals")):
+        (row,) = result[collection]
+        (chosen,) = row["alternates"]
+        original = row if layer == "property" else next(iter(row["class_links"]), None)
+        export["tags"].append({
+            "job_id": export["job_id"], "document_id": DOC.document_id,
+            "tag_id": row["id"], "span": row["span"], "layer": layer,
+            "reviewer_verdict": "swapped",
+            "final_concept_iri": chosen["folio_iri"] if chosen else None,
+            "final_concept_label": chosen["folio_label"] if chosen else "No class",
+            "original_record": {"primary": original, "backups": row["alternates"]},
+        })
+    job_file(tmp_path, export["job_id"]).write_text(json.dumps(job))
+    args = (export, tmp_path / "jobs", {DOC.document_id: DOC}, HASH)
+    reviewed = review_export_annotations(*args)
+    assert [(row.layer, row.reviewer_verdict, row.final_concept) for row in reviewed] == [
+        ("class", "confirmed", base + "claim"),
+        ("property", "swapped", base + "submitted"),
+        ("individual", "swapped", backup),
+    ]
+    assert [row.layer for row in review_export_annotations(*args, layers=["class"])] == ["class"]
+    predictions = [row.model_copy(update={
+        "concept": row.final_concept, "reviewer_verdict": "unreviewed", "final_concept": None,
+    }) for row in reviewed]
+    scores = score_spans(
+        predictions, reviewed, [DOC], neighbors=lambda _: set(), has_definition=lambda _: False,
+        gold_mode="review",
+    )
+    assert scores.strict.by_layer["individual"].tp == scores.lenient.by_layer["individual"].tp == 1
+    assert scores.strict.by_layer["property"].tp == 1
+
+    individual_row = export["tags"][-1]
+    original = individual_row["original_record"]
+    del original["primary"]
+    with pytest.raises(ValueError, match=r"original_record\.primary"):
+        review_export_annotations(*args)
+    original["primary"] = None if primary is not None else original["backups"][0]
+    with pytest.raises(ValueError, match="original_record does not match"):
+        review_export_annotations(*args)

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TypedDict
 
 from folio_eval.enrich_job_export import panel_job_lock, parse_job_cache
+from folio_eval.panel_merge import tag_counts_by_layer
 from folio_eval.span_schema import LAYERS, Layer, Nonempty, SpanAnnotation, SpanDocument
 from pydantic import TypeAdapter
 
@@ -26,6 +27,7 @@ class DocumentStats(TypedDict):
     word_count: int
     tags_per_100_words: dict[Layer, float]
     tag_counts: dict[str, int]
+    tag_counts_by_layer: dict[Layer, dict[str, int]]
     disagreement_share: float
 
 
@@ -81,6 +83,7 @@ def _document_stats(path: Path) -> tuple[str, DocumentStats]:
             "single_source": priorities["single_source"],
             "disagreement": priorities["disagreement"],
         },
+        "tag_counts_by_layer": tag_counts_by_layer(tags),
         "disagreement_share": priorities["disagreement"] / len(tags) if tags else 0.0,
     }
 
@@ -227,6 +230,17 @@ def _markdown(report: ReviewPlan) -> str:
             f"{counts['single_source']} | {counts['disagreement']} | {stats['disagreement_share']:.1%} | "
             f"{_markdown_label(replies) or 'unknown'} |"
         )
+    rows.extend([
+        "",
+        "| Document | Layer | Agreed | Single-source | Disagreement |",
+        "| --- | --- | ---: | ---: | ---: |",
+    ])
+    for document_id, stats in report["documents"].items():
+        label = _markdown_label(document_id)
+        for layer, counts in stats["tag_counts_by_layer"].items():
+            rows.append(
+                f"| {label} | {layer} | {counts['agreed']} | {counts['single_source']} | {counts['disagreement']} |"
+            )
     if report["incomplete"]:
         rows.extend(["", "Incomplete documents", ""])
         rows.extend(f"- {_markdown_label(document_id)}" for document_id in report["incomplete"])

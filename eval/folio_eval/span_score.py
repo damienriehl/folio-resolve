@@ -77,7 +77,7 @@ def _lenient_matches(
             for target in groups[document, layer]
             if start < target[2]
             and target[1] < end
-            and (concept == target[4] or concept in related(target[4]))
+            and (concept == target[4] or (concept and target[4] and concept in related(target[4])))
         ]
 
     return {
@@ -155,7 +155,7 @@ def _table(
         ("fn", gold - matched_gold),
     ):
         for doc, _, _, layer, concept in keys:
-            split = "has_definition" if defined(concept) else "no_definition"
+            split = "has_definition" if concept and defined(concept) else "no_definition"
             for bucket in (overall, layers[layer], types[document_types[doc]], definition[split]):
                 bucket[outcome] += 1
     return ScoreTable(
@@ -198,8 +198,10 @@ def score_spans(
                 or (gold_mode == "review" and tag.reviewer_verdict not in {"confirmed", "swapped"})
             ):
                 continue
-            concept = (tag.final_concept or tag.concept) if is_gold else tag.concept
-            result.add((tag.document_id, tag.start, tag.end, tag.layer, concept))
+            if is_gold and tag.reviewer_verdict == "swapped":
+                result.add((*tag.key[:4], tag.final_concept or ""))
+            else:
+                result.add(tag.key)
         return result
 
     pred_keys, gold_keys = keys(predicted), keys(gold, is_gold=True)
@@ -217,7 +219,8 @@ def project_passages(annotations: Iterable[SpanAnnotation]) -> dict[str, set[str
     """Collapse span-layer keys to the distinct concepts emitted for each passage."""
     projected: dict[str, set[str]] = defaultdict(set)
     for annotation in annotations:
-        projected[annotation.document_id].add(annotation.concept)
+        if annotation.concept is not None:
+            projected[annotation.document_id].add(annotation.concept)
     return dict(projected)
 
 
