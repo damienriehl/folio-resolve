@@ -10,7 +10,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from .concept_card import ConceptCard
 from .panel_merge import PRIORITY
-from .span_schema import SpanAnnotation, SpanDocument
+from .span_schema import SpanAnnotation, SpanDocument, SpanKey
 
 ENRICH_REVISION = "0b87d1a2af8be0920c85e6d3f5afae53fa4d0dbb"
 # Stable fixture timestamps let resumed runs reproduce their job bytes exactly.
@@ -19,6 +19,10 @@ EXPORT_TIMESTAMP = "2026-12-17T00:00:00Z"
 
 def _id(key: object) -> str:
     return str(uuid5(NAMESPACE_URL, "folio/spanbench/" + json.dumps(key, ensure_ascii=False)))
+
+
+def enrich_tag_id(review_set: str, key: SpanKey) -> str:
+    return _id((review_set, key))
 
 
 def _card_fields(card: ConceptCard) -> dict[str, object]:
@@ -39,7 +43,7 @@ def enrich_job(
     ontology_sha256: str,
     is_class: Callable[[str], bool],
     review_set: str = "Span benchmark panel",
-    review_reasons: Mapping[tuple[str, int, int, str, str], str] | None = None,
+    review_reasons: Mapping[SpanKey, str] | None = None,
 ) -> dict[str, Any]:
     """Write the main-view job shape and retain lossless panel rows in result metadata.
 
@@ -52,11 +56,11 @@ def enrich_job(
     ordered = sorted(tags, key=lambda tag: tag.key)
     cards = cache(lookup)
     classes: dict[str, list[SpanAnnotation]] = {}
-    annotation_ids: dict[tuple[str, int, int, str, str], str] = {}
+    annotation_ids: dict[SpanKey, str] = {}
     for tag in ordered:
         if tag.layer == "class":
             classes.setdefault(tag.concept, []).append(tag)
-            annotation_ids[tag.key] = _id((review_set, tag.key))
+            annotation_ids[tag.key] = enrich_tag_id(review_set, tag.key)
 
     for tag in ordered:
         text = tag.quoted_text(document)
@@ -85,7 +89,7 @@ def enrich_job(
                 }
             )
         row: dict[str, object] = {
-            "id": _id((review_set, tag.key)),
+            "id": enrich_tag_id(review_set, tag.key),
             "span": {"start": tag.start, "end": tag.end, "text": text},
             "lineage": lineage,
             "review_priority": priority,
@@ -97,10 +101,11 @@ def enrich_job(
                     (rejected.reason, rejected.sources)
                 )
 
-        if reason and alternatives:
-            # The same screen shows the check's reason in the alternative popover.
-            first = next(iter(alternatives))
-            alternatives[first].insert(0, (reason, ()))
+        if reason:
+            # Reconsidering the current concept is a valid action even when the
+            # checker has no different concept to propose.
+            first = next(iter(alternatives), tag.concept)
+            alternatives.setdefault(first, []).insert(0, (reason, ()))
         backups = [
             {
                 **_card_fields(cards(iri)),
