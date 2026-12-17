@@ -1,0 +1,20 @@
+"""Review provenance version for the span benchmark harness."""
+
+from __future__ import annotations
+
+HARNESS_VERSION = 1
+
+# Append the normalized source digest for each new version. The test lists the
+# producer modules that can change the contents of a job.
+HARNESS_SOURCE_DIGESTS = {
+    1: "e302497acfab1849ff3822dcbe69782a25e03fbee9b3a84912e97e6c504321cb",
+}
+
+
+def require_current_harness_version(job_id: str, marker: object) -> None:
+    version = marker.get("harness_version") if isinstance(marker, dict) else None
+    if type(version) is not int or version != HARNESS_VERSION:
+        raise ValueError(
+            f"Job {job_id} requires harness_version {HARNESS_VERSION} (found {version!r}). "
+            "Rebuild the job from saved replies with --relocate and re-export the review."
+        )

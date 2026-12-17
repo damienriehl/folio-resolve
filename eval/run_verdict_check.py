@@ -30,7 +30,7 @@ def main() -> None:
         help="Folio-enrich review exports bound to original panel jobs",
     )
     parser.add_argument(
-        "--panel-jobs", type=Path, help="Original panel jobs for native review exports"
+        "--panel-jobs", type=Path, help="Current panel jobs directory for native review exports"
     )
     parser.add_argument(
         "--layers", choices=LAYERS, nargs="+", default=LAYERS,

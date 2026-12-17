@@ -24,9 +24,9 @@ from .enrich_job_export import (
     job_content_marker,
     panel_job_lock,
     parse_job_cache,
-    require_current_placement_version,
     utf16_offsets,
 )
+from .harness_version import require_current_harness_version
 from .span_schema import (
     LAYERS,
     Layer,
@@ -102,16 +102,47 @@ class _ReviewExport(BaseModel):
     tags: list[_ExportTag]
 
 
-def _read_panel_job(panel_jobs: Path, filename: str) -> bytes:
+@dataclass(frozen=True)
+class ReviewSnapshot:
+    annotations: list[SpanAnnotation]
+    unresolved_count: int
+
+
+def _read_panel_job(output: Path, filename: str) -> tuple[Path, bytes]:
+    """Read current or historical job bytes under the caller's publication lock."""
+    path = output / "jobs" / filename
+    try:
+        return path, path.read_bytes()
+    except FileNotFoundError:
+        archived = output / "superseded" / filename
+        return archived, archived.read_bytes()
+
+
+def _read_current_panel_job(panel_jobs: Path, job_id: str) -> dict[str, Any]:
     panel_jobs = panel_jobs.resolve()
     if panel_jobs.name not in {"jobs", "superseded"}:
-        return (panel_jobs / filename).read_bytes()
+        raise ValueError(f"supply the panel output's jobs directory for --panel-jobs: {panel_jobs}")
     output = panel_jobs.parent
-    with panel_job_lock(output, shared=True):
-        try:
-            return (output / "jobs" / filename).read_bytes()
-        except FileNotFoundError:
-            return (output / "superseded" / filename).read_bytes()
+    try:
+        with panel_job_lock(output, shared=True):
+            path, raw = _read_panel_job(output, f"{job_id}.json")
+            job_cache = parse_job_cache(raw, path)
+            if path.parent.name == "jobs":
+                return job_cache
+            document_id = job_cache["job"]["result"]["metadata"]["document_id"]
+            for candidate in sorted((output / "jobs").glob("*.json")):
+                current = parse_job_cache(candidate.read_bytes(), candidate)
+                if current["job"]["result"]["metadata"].get("document_id") == document_id:
+                    raise ValueError(
+                        f"Panel job {job_id} is superseded for {document_id}; "
+                        f"use current job {candidate.stem} to re-review the document."
+                    )
+            raise ValueError(
+                f"Panel job {job_id} is superseded for {document_id} and no current job exists. "
+                "Rebuild the job from saved replies with --relocate and re-review the document."
+            )
+    except FileNotFoundError as exc:
+        raise ValueError(f"original panel job {job_id} not found under {panel_jobs}") from exc
 
 
 def _parse_review_export(payload: object) -> _ReviewExport:
@@ -133,9 +164,13 @@ def _original_record(layer: Layer, tag: Mapping[str, Any]) -> _OriginalRecord:
 
 
 def _effective_verdict(
-    row: _ExportTag, supplied: _OriginalRecord, expected: _OriginalRecord,
+    row: _ExportTag, expected: _OriginalRecord,
 ) -> tuple[VerdictAction, str | None]:
-    if supplied.primary != expected.primary or Counter(supplied.backups) != Counter(expected.backups):
+    supplied = row.original_record
+    if supplied is not None and (
+        (supplied.primary is not None and supplied.primary != expected.primary)
+        or (supplied.backups is not None and Counter(supplied.backups) != Counter(expected.backups))
+    ):
         raise ValueError(f"original_record does not match original panel tag {row.tag_id}")
 
     final = row.final_concept_iri
@@ -150,17 +185,16 @@ def _effective_verdict(
     return ("confirmed" if final == expected.primary.folio_iri else "swapped"), final
 
 
-def _require_reviewable_job(export: _ReviewExport, job: Mapping[str, Any]) -> set[str]:
+def _require_reply_completion(
+    export: _ReviewExport, job: Mapping[str, Any], marker: dict[str, Any],
+) -> set[str]:
     """Require proof of a successful reply from both configured panel sources."""
     job_id = str(export.job_id)
-    metadata = job["result"]["metadata"]
-    marker = metadata.get(REVIEW_SOURCE_KEY)
     rebuild = "Rebuild the job from saved replies with --relocate and re-export the review."
-    if not isinstance(marker, dict) or not isinstance(marker.get("reply_completion"), dict):
+    if not isinstance(marker.get("reply_completion"), dict):
         raise ValueError(
             f"incomplete panel job for {export.document_id} ({job_id}): "
-            "missing job content marker with reply_completion. "
-            f"{rebuild}"
+            f"missing reply_completion in the job content marker. {rebuild}"
         )
     completion = TypeAdapter(dict[Nonempty, bool | None]).validate_python(
         marker["reply_completion"], strict=True,
@@ -189,10 +223,9 @@ def _require_reviewable_job(export: _ReviewExport, job: Mapping[str, Any]) -> se
 
 
 def _require_original_candidates(export: _ReviewExport, layers: Collection[Layer]) -> None:
-    class_only = set(layers) == {"class"}
     missing: set[str] = set()
     for row in export.tags:
-        if class_only and row.layer != "class":
+        if row.layer not in layers:
             continue
         original = row.original_record
         if original is None or original.primary is None:
@@ -213,22 +246,25 @@ def _bind_review_export(
     documents: Mapping[str, SpanDocument],
     ontology_sha256: str,
     layers: Collection[Layer],
-) -> list[SpanAnnotation]:
+) -> ReviewSnapshot:
     if panel_jobs is None:
         raise ValueError("supply --panel-jobs for native folio-enrich review exports")
-    filename = f"{export.job_id}.json"
-    try:
-        cache = parse_job_cache(_read_panel_job(panel_jobs, filename), filename)
-    except FileNotFoundError as exc:
-        raise ValueError(f"original panel job {export.job_id} not found under {panel_jobs}") from exc
+    job_id = str(export.job_id)
+    cache = _read_current_panel_job(panel_jobs, job_id)
     job = cache["job"]
     result = job["result"]
     metadata = result["metadata"]
-    require_current_placement_version(str(export.job_id), metadata)
+    marker = metadata.get(REVIEW_SOURCE_KEY)
+    if not isinstance(marker, dict):
+        raise ValueError(
+            f"incomplete panel job for {export.document_id} ({job_id}): "
+            "missing job content marker with harness_version and reply_completion. "
+            "Rebuild the job from saved replies with --relocate and re-export the review."
+        )
+    require_current_harness_version(job_id, marker)
     document = documents.get(export.document_id)
     if document is None:
         raise ValueError(f"unknown review document ID {export.document_id}")
-    job_id = str(export.job_id)
     if (
         cache["jobId"] != job_id
         or job["id"] != job_id
@@ -240,7 +276,7 @@ def _bind_review_export(
         raise ValueError(f"panel job input changed for {document.document_id}")
     if "questioned_verdicts" in metadata:
         raise ValueError(f"job {job_id} is a verdict-check job. Supply the original panel job.")
-    sources = _require_reviewable_job(export, job)
+    sources = _require_reply_completion(export, job, marker)
     _require_original_candidates(export, layers)
     originals = {
         enrich_tag_id(job["review_set"], tag.key, metadata.get("tag_id_namespace")): tag
@@ -260,6 +296,7 @@ def _bind_review_export(
     )
     verdicts = []
     seen = set()
+    unresolved = 0
     for row in export.tags:
         tag_id = str(row.tag_id)
         original = originals.get(tag_id)
@@ -280,13 +317,16 @@ def _bind_review_export(
         ):
             raise ValueError(f"review export does not match original panel tag {tag_id}")
         seen.add(tag_id)
-        if row.layer not in layers:
-            continue
         expected = _original_record(row.layer, job_row)
         if expected.primary.folio_iri != original.concept:
             raise ValueError(f"panel job has conflicting primary candidates for tag {tag_id}")
-        supplied = _OriginalRecord.model_validate(row.original_record, from_attributes=True)
-        action, final = _effective_verdict(row, supplied, expected)
+        action, final = _effective_verdict(row, expected)
+        if row.layer not in layers:
+            continue
+        if action == "unreviewed" and (
+            not original.panel_agreed or row.final_concept_iri != expected.primary.folio_iri
+        ):
+            unresolved += 1
         verdicts.append(
             SpanAnnotation.model_validate(
                 {
@@ -296,9 +336,9 @@ def _bind_review_export(
                 }
             )
         )
-    if seen != originals.keys():
+    if any(tag_id not in seen for tag_id, tag in originals.items() if tag.layer in layers):
         raise ValueError(f"review export is missing panel tags from {document.document_id}")
-    return verdicts
+    return ReviewSnapshot(verdicts, unresolved)
 
 
 def review_export_annotations(
@@ -312,7 +352,7 @@ def review_export_annotations(
     """Bind a folio-enrich review export to its original panel job and document."""
     return _bind_review_export(
         _parse_review_export(payload), panel_jobs, documents, ontology_sha256, layers,
-    )
+    ).annotations
 
 
 def load_review_snapshots(
@@ -322,7 +362,7 @@ def load_review_snapshots(
     ontology_sha256: str,
     *,
     layers: Collection[Layer] = LAYERS,
-) -> dict[str, list[SpanAnnotation]]:
+) -> dict[str, ReviewSnapshot]:
     """Read snapshots keyed by document, including empty snapshots."""
     snapshots: dict[str, tuple[Path, _ReviewExport]] = {}
     for path in paths:
@@ -337,7 +377,7 @@ def load_review_snapshots(
                 f"{prior_path} (job {prior.job_id}) and {path} (job {export.job_id})"
             )
         snapshots[export.document_id] = (path, export)
-    verdicts: dict[str, list[SpanAnnotation]] = {}
+    verdicts: dict[str, ReviewSnapshot] = {}
     for document_id, (path, export) in snapshots.items():
         try:
             verdicts[document_id] = _bind_review_export(
@@ -358,7 +398,7 @@ def load_review_exports(
 ) -> list[SpanAnnotation]:
     """Read the annotations from at most one native review snapshot per document."""
     snapshots = load_review_snapshots(paths, panel_jobs, documents, ontology_sha256, layers=layers)
-    return [tag for snapshot in snapshots.values() for tag in snapshot]
+    return [tag for snapshot in snapshots.values() for tag in snapshot.annotations]
 
 
 @dataclass(frozen=True)

@@ -15,6 +15,7 @@ from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 from .concept_card import ConceptCard
+from .harness_version import HARNESS_VERSION
 from .panel_merge import PRIORITY
 from .panel_tag import PLACEMENT_VERSION
 from .span_schema import SpanAnnotation, SpanDocument, SpanKey
@@ -64,19 +65,12 @@ def _review_source_fields(metadata: Mapping[str, Any]) -> dict[str, object]:
 def job_content_marker(job: Mapping[str, Any]) -> dict[str, object]:
     """Capture the original job content for export with the review snapshot."""
     body = {key: value for key, value in job.items() if key != "id"}
-    return {
-        "sha256": _job_content_digest(body),
-        **_review_source_fields(body["result"]["metadata"]),
-    }
-
-
-def require_current_placement_version(job_id: str, metadata: Mapping[str, object]) -> None:
-    version = metadata.get("placement_version")
-    if type(version) is not int or version != PLACEMENT_VERSION:
-        raise ValueError(
-            f"Job {job_id} requires placement_version {PLACEMENT_VERSION} (found {version!r}). "
-            "Rerun the original panel with --relocate and re-export the review."
-        )
+    metadata = body["result"]["metadata"]
+    saved = metadata.get(REVIEW_SOURCE_KEY)
+    marker = {"sha256": _job_content_digest(body), **_review_source_fields(metadata)}
+    if isinstance(saved, dict) and "harness_version" in saved:
+        marker["harness_version"] = saved["harness_version"]
+    return marker
 
 
 @contextmanager
@@ -305,7 +299,10 @@ def enrich_job(
         },
     }
     metadata = job["result"]["metadata"]
-    metadata[REVIEW_SOURCE_KEY] = _review_source_fields(metadata)
+    metadata[REVIEW_SOURCE_KEY] = {
+        **_review_source_fields(metadata),
+        "harness_version": HARNESS_VERSION,
+    }
     # The provisional IDs are stable placeholders, including in individual links.
     # Hash the rendered job (including placement metadata) before assigning final IDs,
     # then hash again to bind the job ID to the completed payload.

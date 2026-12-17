@@ -675,6 +675,10 @@ def test_reported_error_with_a_claim_keeps_checkpoint_but_excludes_vote(ontology
     checkpoint.write_text(json.dumps(saved))
     relocated, _ = run(lambda *_: pytest.fail("relocate called a runner"), relocate=True)
     assert relocated == report
+    saved = json.loads(checkpoint.read_bytes())
+    # Current stage markers alone cannot make a reply from an old harness reusable.
+    saved["replies"]["b"].pop("harness_version", None)
+    saved["replies"]["b"]["error"] = None
     saved["replies"]["a"].pop("reply_version", None)
     checkpoint.write_text(json.dumps(saved))
     corrected = FakeRunner(claim)

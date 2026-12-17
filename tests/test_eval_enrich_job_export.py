@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from folio_eval.concept_card import ConceptCard
 from folio_eval.enrich_job_export import enrich_job
+from folio_eval.harness_version import HARNESS_VERSION
 from folio_eval.panel_merge import merge_panel
 from folio_eval.span_schema import RejectedCandidate, SpanAnnotation, SpanDocument
 
@@ -165,6 +166,7 @@ def test_review_source_binds_the_original_job_and_source_completion():
     assert "job_content" not in cache
     assert marker == {
         "sha256": hashlib.sha256(json.dumps(job, sort_keys=True).encode()).hexdigest(),
+        "harness_version": HARNESS_VERSION,
         "placement_version": metadata["placement_version"],
         "document_id": DOC.document_id,
         "reply_completion": completion,

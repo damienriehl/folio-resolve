@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Annotated, Literal
 
 from pydantic import Field, ValidationError
 
+from .harness_version import HARNESS_VERSION
 from .span_schema import (
     Layer,
     LineageStep,
@@ -265,6 +266,7 @@ class PanelReply(SpanRecord):
     raw_reply: str | None = None
     placement_version: int | None = None
     reply_version: int | None = None
+    harness_version: int | None = None
     tags_returned: int = 0
     dropped_unlocatable: int = 0
     dropped_ambiguous: int = 0
@@ -313,7 +315,7 @@ def parse_panel_reply(
     except ValidationError:
         return PanelReply(
             error="invalid_response", raw_reply=reply.events, placement_version=PLACEMENT_VERSION,
-            reply_version=REPLY_VERSION,
+            reply_version=REPLY_VERSION, harness_version=HARNESS_VERSION,
         )
     locator = _locator if _locator is not None else _SpanLocator(document.text)
     tags: list[SpanAnnotation] = []
@@ -379,6 +381,7 @@ def parse_panel_reply(
         raw_reply=reply.events,
         placement_version=PLACEMENT_VERSION,
         reply_version=REPLY_VERSION,
+        harness_version=HARNESS_VERSION,
         tags_returned=len(parsed.tags),
         dropped_unlocatable=location_failures["unlocatable"],
         dropped_ambiguous=location_failures["ambiguous"],
@@ -511,7 +514,12 @@ def collect_panel(
                 result = None
                 if previous is not None and previous.raw_reply is not None:
                     placement_changed = previous.placement_version != PLACEMENT_VERSION
-                    if relocate or placement_changed or previous.reply_version != REPLY_VERSION:
+                    if (
+                        relocate
+                        or placement_changed
+                        or previous.reply_version != REPLY_VERSION
+                        or previous.harness_version != HARNESS_VERSION
+                    ):
                         result = parse(RunnerReply(previous.raw_reply))
                         # Retry failures already recorded by the old run. A newly
                         # rejected placement is reported as such on this pass.
@@ -533,6 +541,7 @@ def collect_panel(
                         error="missing_reply" if relocate else "runner_failed",
                         placement_version=PLACEMENT_VERSION,
                         reply_version=REPLY_VERSION,
+                        harness_version=HARNESS_VERSION,
                     )
                 if result.error:
                     LOGGER.warning(

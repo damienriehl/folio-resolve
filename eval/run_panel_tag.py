@@ -12,12 +12,13 @@ from typing import Any
 
 from folio_eval.concept_card import concept_card
 from folio_eval.enrich_job_export import (
+    REVIEW_SOURCE_KEY,
     enrich_job,
     job_content_id,
     panel_job_lock,
     parse_job_cache,
-    require_current_placement_version,
 )
+from folio_eval.harness_version import require_current_harness_version
 from folio_eval.lookup_labels import ExactLabelLookup
 from folio_eval.panel_merge import merge_panel
 from folio_eval.panel_tag import (
@@ -51,7 +52,7 @@ def _valid_staged_job(staged: Path, job_id: str, document_id: str) -> bool:
         metadata = job["result"]["metadata"]
         if metadata["document_id"] != document_id:
             return False
-        require_current_placement_version(job_id, metadata)
+        require_current_harness_version(job_id, metadata.get(REVIEW_SOURCE_KEY))
         body = {key: value for key, value in job.items() if key != "id"}
         return bool(
             cache["jobId"] == job["id"] == job_id == job_content_id(body)

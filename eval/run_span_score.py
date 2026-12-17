@@ -29,7 +29,7 @@ def main() -> None:
         help="Review mode validates native folio-enrich exports and scores fully resolved documents",
     )
     parser.add_argument(
-        "--panel-jobs", type=Path, help="Original versioned panel jobs for native review exports"
+        "--panel-jobs", type=Path, help="Current panel jobs directory for native review exports"
     )
     parser.add_argument(
         "--allow-unreviewed", action="store_true",
@@ -80,13 +80,10 @@ def main() -> None:
                 parser.error(f"missing review snapshot for {', '.join(sorted(unreviewed))}")
             gold_by_source = {"human_reviewed": [], "panel_agreed": []}
             for document_id, snapshot in snapshots.items():
-                pending = sum(
-                    tag.reviewer_verdict == "unreviewed" and not tag.panel_agreed for tag in snapshot
-                )
-                if pending:
-                    unresolved[document_id] = pending
+                if snapshot.unresolved_count:
+                    unresolved[document_id] = snapshot.unresolved_count
                     continue
-                for tag in snapshot:
+                for tag in snapshot.annotations:
                     if tag.reviewer_verdict in {"confirmed", "swapped"}:
                         gold_by_source["human_reviewed"].append(tag)
                     elif tag.reviewer_verdict == "unreviewed" and not args.require_human_reviewed:

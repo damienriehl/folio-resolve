@@ -38,14 +38,18 @@ Regenerating the audit packet: always pass `--clusters eval/data/reports/cluster
 
 - **Panel job file.** The binding marker is the object at
   `cache.job.result.metadata.review_source`. It contains `sha256` (the lowercase
-  SHA-256 digest of the original job body), `placement_version` (an integer),
-  `document_id` (a string), and `reply_completion` (an object keyed by every
-  configured panel source). A source value of `true` means success, including
+  SHA-256 digest of the original job body), `harness_version` (the integer
+  version for reply parsing, error handling, placement, merge, and export),
+  `placement_version` (the integer retained for the review app's validation
+  contract), `document_id` (a string), and `reply_completion` (an object keyed
+  by every configured panel source). A source value of `true` means success, including
   zero tags, `false` means failure, and `null` means the reply is missing. The
   completion map matches `cache.job.result.metadata.reply_completion`. A reply
   that reports an error fails even when it contains tags. Its tags stay in the
   checkpoint for diagnosis. Only a successful retry contributes that source's
-  tags to the merge, agreement, and review jobs. The
+  tags to the merge, agreement, and review jobs. The normalized source digest
+  pinned beside `HARNESS_VERSION` makes changes to the producer modules require
+  an explicit version bump and a new digest entry. The
   digest is computed from `cache.job` with `id` and the marker's `sha256`
   omitted, using UTF-8 and Python's `json.dumps(body, sort_keys=True)`. The
   exporter pin `0b87d1a2af8be0920c85e6d3f5afae53fa4d0dbb` declares `Job.result`
@@ -56,30 +60,40 @@ Regenerating the audit packet: always pass `--clusters eval/data/reports/cluster
   unchanged through every job write, including review edits and serialization.
   Return that same object as the top-level `job_content` key of every native
   review export for the job, alongside `job_id`, `document_id`, and `tags`.
-  Include it when `tags` is empty and preserve the original digest.
-- **Review importer.** Supply the original exported job file through
-  `--panel-jobs`. The importer validates the job ID, document, text, ontology,
-  placement version, marker, and review row identities and spans against that
-  original. If the export includes `job_content`, it must match the saved marker exactly. When
-  an older app build omits the key, the importer uses the saved marker and
-  performs the same job and row checks. A present null or mismatched marker is
-  refused. The importer, scorer, and verdict-check require the saved
-  `review_source` marker to record `true` in `reply_completion` for every
-  configured source. A legacy cache marker or export echo cannot supply that proof. Rebuild
-  jobs without completion proof from saved replies with `--relocate` and
-  re-export the review. For failed or missing replies, the error identifies the
-  document and affected sources. An empty snapshot from a successful panel job
-  counts as coverage.
-- **Original candidates.** Review export rows must provide
+  Include it when `tags` is empty and preserve the original digest. The review
+  app treats the marker as opaque and its own marker validation must tolerate
+  additional keys. Adding `harness_version` implies no review-app change.
+- **Review importer.** Supply the panel output's `jobs/` directory through
+  `--panel-jobs`. A snapshot binds to the current job for its document. Jobs
+  found only in `superseded/` are available for history and diagnostics. The
+  refusal names the current job to re-review against. The importer verifies
+  the job ID, document, text, ontology, marker, and review row identities and
+  spans. If the export includes `job_content`, it must match the saved marker
+  exactly. When an older app build omits the key, the importer uses the saved
+  marker and performs the same job and row checks. A present null or
+  mismatched marker is refused. The importer, scorer, and verdict-check
+  require the job's saved `review_source.harness_version` to equal
+  `HARNESS_VERSION` exactly and `reply_completion` to record `true` for both
+  configured sources. Rebuild jobs with missing or different harness versions
+  or missing completion proof from saved replies with `--relocate`, then
+  re-review and export against the rebuilt job. For failed or missing replies,
+  the error identifies the document and affected sources. An empty snapshot
+  from a successful panel job counts as coverage.
+- **Original candidates.** Every row in the selected layers must be present and provide
   `original_record.primary` and `original_record.backups` so the importer can
   match the original candidates. The newer folio-enrich export route supplies
   both fields for all three layers. With an older export missing either field
   on property or individual rows, pass `--layers class` to scoring or
-  verdict-check to import just the class layer. Other layer selections require
-  originals on every row, and a refusal names the missing fields.
+  verdict-check to import just the class layer. A class-only snapshot of a
+  multi-layer job works with `--layers class`. Any rows supplied from other
+  layers are checked against the original job, including their displayed
+  concept and any original candidates provided, and are ignored for gold.
 - **Review scoring.** Every disagreement and single-source tag on a document
   within the selected layers needs a confirmed, swapped, or rejected verdict
-  before scoring. The report lists excluded unresolved documents with their
+  before scoring. An unreviewed row that displays a different primary from the
+  original job is also unresolved, even if the panel agreed on the original.
+  This can occur after promoting a backup, rejecting it, and restoring the row.
+  The report lists excluded unresolved documents with their
   unresolved tag counts. This keeps their predictions out of score
   denominators. Confirmed and swapped tags supply `human_reviewed` gold, and
   untouched agreed tags supply `panel_agreed` gold. A rejection resolves the
