@@ -41,6 +41,10 @@ Decision models changed since September: Damien now has Jev access, OpenAI shipp
 - **Check the gold before trusting any score.** (session-settled: user-approved — chosen over reusing the September gold as is: scores under 6% may reflect the gold or the answer rule.) Governs R4, R5, R12, R13.
 - **The judge sits behind one swappable interface.** (session-settled: user-directed — chosen over wiring Jev in directly: Laya, a cheap LLM, and future methods must drop in.) Governs R9, R10.
 - **Stages run as soon as each is ready.** (session-settled: user-directed — chosen over a today-and-tomorrow split.) Governs sequencing only.
+- **The output goal is folio-enrich's annotation model, not a per-passage concept list.** Spans may overlap and carry three layers: classes, properties, and individuals. (session-settled: user-directed — chosen over the benchmark's passage-level concept sets: "Excessive Force Claim" is a class while "Claim" inside it is the property *asserted*.) Governs R16, R17, R18.
+- **Keep folio-enrich's output goals; rethink the methods.** (session-settled: user-directed — chosen over rebuilding output conventions: enrich already settled lineage, source agreement, confidence, and reviewer feedback.) Governs R16, R7.
+- **H0 reviews in folio-enrich's main annotation view.** (session-settled: user-directed — chosen over the proposition review workspace, which is unfinished.) Governs R12, R13.
+- **H0 uses real public documents alongside demo-style exemplars.** (session-settled: user-directed — chosen over the synthetic corpus alone.) Governs R19.
 - **Jev spend is capped at $10, synthetic and public passages only.** (session-settled: user-approved, 2026-12-17.) Governs R11.
 
 ### Requirements
@@ -51,12 +55,20 @@ Decision models changed since September: Damien now has Jev access, OpenAI shipp
 - R2. A coverage report states, per attribute and per top-level branch, how many concepts carry it. The 2026-12-17 reading of `FOLIO.owl`: 18,327 classes; 15,415 with a definition; 7,371 with a synonym; 5,689 with a non-English label; 487 with an example.
 - R3. Every experiment reports its scores split by whether the gold concept has a definition, so the cost of missing attributes is measured rather than assumed.
 
+**Output contract**
+
+- R16. Every experiment emits folio-enrich's annotation shape: a span with character offsets, the layer (class, property, or individual), the FOLIO concept, a confidence, the lanes that agreed, and a stage-by-stage lineage.
+- R17. Spans may overlap or nest, within a layer and across layers, and no stage drops a span because another span contains it.
+- R18. Scoring counts a hit when span, layer, and concept all match gold. A second table gives credit for a boundary that overlaps the gold span and for a parent or child of the gold concept, so near answers are visible.
+
 **H0: gold validity**
 
-- R4. A frontier model with full ontology lookup tags a sample of benchmark passages with no cost limit, and the result is scored against the existing gold under the strict rule.
+- R4. A frontier model with full ontology lookup tags the H0 sample in the R16 shape with no cost limit. Where a sample passage comes from the existing benchmark, its tags are also scored against that gold under the strict passage-level rule.
+- R19. The H0 sample covers contracts, complaints, answers, motions, briefs, judicial opinions, and timekeeping narratives (transactional, litigation, regulatory, advisory), drawing on real public documents where they exist and on exemplars modeled on folio-enrich's demo items elsewhere.
 - R5. For each tag, the frontier model also records the concepts it weighed and rejected, with a one-line reason each.
 - R12. Damien can open each H0 passage in the folio-enrich review screen and see the frontier tags in place on the text.
 - R13. The review screen shows each tag's near misses, and Damien can swap a tag for one of its near misses, confirm it, or reject it, in one action each.
+- R20. The review screen can order tags so the least certain come first, so a short review covers the decisions most likely to be wrong.
 - R15. Damien's verdicts are saved as the adjudicated gold, and every later experiment reports against both the original gold and the adjudicated gold.
 
 **H1: candidate lanes**
@@ -78,7 +90,8 @@ Decision models changed since September: Damien now has Jev access, OpenAI shipp
 ### Acceptance Examples
 
 - AE1. **Covers R5, R13.** Given the frontier model tagged a clause *Indemnification* and weighed *Hold Harmless Provision*, when Damien opens that tag, then he sees *Hold Harmless Provision* with its reason and can swap to it in one action.
-- AE2. **Covers R4.** Given the frontier model also scores under 10% strict F1 against the existing gold, then the report says the gold or answer rule is the limiting factor, and later experiments lead with adjudicated-gold scores.
+- AE6. **Covers R17.** Given the heading "Excessive Force Claim", then the output holds the class *Excessive Force Claim* on the whole phrase and the property *asserted* on "Claim", and both appear in the review screen.
+- AE2. **Covers R4.** Given the frontier model also scores under 10% strict F1 against the existing gold on benchmark passages, then the report says the gold or answer rule is the limiting factor, and later experiments lead with adjudicated-gold scores.
 - AE3. **Covers R7.** Given a concept proposed by both the ruler and the LLM proposer, then its record names both lanes.
 - AE4. **Covers R3.** Given a gold concept with no definition, then its result counts in the "no definition" split of every score table.
 - AE5. **Covers R10.** Given a no-match control passage, when a judge's no-match probability exceeds its fitted threshold, then the passage emits no tags and counts as a correct abstention.
@@ -97,6 +110,8 @@ Decision models changed since September: Damien now has Jev access, OpenAI shipp
 ### Dependencies / Assumptions
 
 - The folio-enrich review screen can load externally produced tags; whether through its existing gold-session routes or a new import path is a planning question.
+- folio-enrich's concept record already has a `backup` state and a source-agreement count; whether near misses reuse them is a planning question.
+- The existing synthetic benchmark's gold is passage-level, so it cannot score R18; span-level gold comes from R15.
 - Quota-funded runs use headless Claude and Codex; only the Jev arm spends money.
 - Claims about Jev, Laya, and the OpenAI Decisions API are vendor or preprint reports and count as unverified until measured here.
 
@@ -104,7 +119,8 @@ Decision models changed since September: Damien now has Jev access, OpenAI shipp
 
 **Deferred to Planning**
 
-- How many passages H0 covers, balancing Damien's review time against statistical power (the working figure is 30).
+- How many documents and tags H0 covers, balancing Damien's review time against statistical power (the working figure is 12 excerpts of 300 to 500 words).
+- Which public sources supply the real documents (court opinions, filed motions and complaints, public-company contract exhibits, billing entries filed with fee petitions), and their licence terms.
 - Whether tree descent in R6 needs Jev, or can run on a quota-funded cheap LLM for the first reading.
 
 ### Sources / Research
