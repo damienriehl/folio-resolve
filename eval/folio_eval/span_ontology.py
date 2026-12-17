@@ -3,12 +3,23 @@
 from __future__ import annotations
 
 import hashlib
+import sys
 from pathlib import Path
 from threading import Lock
 from unittest.mock import patch
 
-from folio import FOLIO
-from folio.models import OWLClass, OWLObjectProperty
+# The optional LLM client's import can open a home-directory log. FOLIO
+# supports importing without that client, including its lexical indexes.
+if "alea_llm_client" not in sys.modules:
+    sys.modules["alea_llm_client"] = None  # type: ignore[assignment]
+    try:
+        from folio import FOLIO
+        from folio.models import OWLClass, OWLObjectProperty
+    finally:
+        del sys.modules["alea_llm_client"]
+else:
+    from folio import FOLIO
+    from folio.models import OWLClass, OWLObjectProperty
 
 _LOAD_LOCK = Lock()
 
