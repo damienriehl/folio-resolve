@@ -20,6 +20,7 @@ from .panel_tag import PLACEMENT_VERSION
 from .span_schema import SpanAnnotation, SpanDocument, SpanKey
 
 ENRICH_REVISION = "0b87d1a2af8be0920c85e6d3f5afae53fa4d0dbb"
+REVIEW_SOURCE_KEY = "review_source"
 # Stable fixture timestamps let resumed runs reproduce their job bytes exactly.
 EXPORT_TIMESTAMP = "2026-12-17T00:00:00Z"
 
@@ -34,7 +35,30 @@ def job_content_id(body: Mapping[str, Any]) -> str:
 
 
 def _job_content_digest(body: Mapping[str, Any]) -> str:
+    result = body["result"]
+    metadata = result["metadata"]
+    marker = metadata.get(REVIEW_SOURCE_KEY)
+    if isinstance(marker, dict) and "sha256" in marker:
+        # Hash the marker's provenance fields along with the rest of the original job.
+        body = {
+            **body,
+            "result": {
+                **result,
+                "metadata": {
+                    **metadata,
+                    REVIEW_SOURCE_KEY: {key: value for key, value in marker.items() if key != "sha256"},
+                },
+            },
+        }
     return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+
+
+def _review_source_fields(metadata: Mapping[str, Any]) -> dict[str, object]:
+    return {
+        "placement_version": metadata["placement_version"],
+        "document_id": metadata["document_id"],
+        "reply_completion": metadata.get("reply_completion", {}),
+    }
 
 
 def job_content_marker(job: Mapping[str, Any]) -> dict[str, object]:
@@ -42,7 +66,7 @@ def job_content_marker(job: Mapping[str, Any]) -> dict[str, object]:
     body = {key: value for key, value in job.items() if key != "id"}
     return {
         "sha256": _job_content_digest(body),
-        "placement_version": body["result"]["metadata"].get("placement_version"),
+        **_review_source_fields(body["result"]["metadata"]),
     }
 
 
@@ -280,6 +304,8 @@ def enrich_job(
             },
         },
     }
+    metadata = job["result"]["metadata"]
+    metadata[REVIEW_SOURCE_KEY] = _review_source_fields(metadata)
     # The provisional IDs are stable placeholders, including in individual links.
     # Hash the rendered job (including placement metadata) before assigning final IDs,
     # then hash again to bind the job ID to the completed payload.
@@ -294,13 +320,13 @@ def enrich_job(
         for link in individual["class_links"]:
             if link["annotation_id"] is not None:
                 link["annotation_id"] = ids[link["annotation_id"]]
-    job["result"]["metadata"]["tag_id_namespace"] = namespace
+    metadata["tag_id_namespace"] = namespace
     marker = job_content_marker(job)
+    metadata[REVIEW_SOURCE_KEY] = marker
     job_id = _id(marker["sha256"])
     return {
         "cache": {
             "jobId": job_id,
-            "job_content": marker,
             "normalizedText": document.text,
             "job": {"id": job_id, **job},
         },

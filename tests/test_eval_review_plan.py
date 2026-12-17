@@ -181,3 +181,30 @@ def test_review_plan_reserves_required_types_without_changing_family_caps(tmp_pa
     ]
     cli.main()
     assert capsys.readouterr() == captured
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (["--budget", "2", "--max-share", "1", "--require-types", "motion", "--require-types", "order"],
+         {"motion": 1, "order": 1}),
+        (["--budget", "10", "--max-share", "0.29999999999999999"],
+         {"dense": 2, "motion": 1, "order": 1}),
+    ],
+    ids=["repeat-required-types", "exact-decimal-share"],
+)
+def test_review_plan_cli_preserves_budget_inputs(tmp_path, monkeypatch, capsys, args, expected):
+    import sys
+
+    import run_review_plan as cli
+
+    jobs = tmp_path / "jobs"
+    jobs.mkdir()
+    row = [("class", "single_source")]
+    for kind, words, count in (("dense", 1, 4), ("motion", 2, 1), ("order", 3, 1)):
+        save_job(jobs, kind, words, row * count, document_type=kind, reply_completion={"a": True})
+    monkeypatch.setattr(sys, "argv", ["run_review_plan", "--panel-output", str(tmp_path), *args])
+    cli.main()
+    report = json.loads(capsys.readouterr().out)
+    assert {row["document_id"]: row["decisions"] for row in report["review_queue"]} == expected
+    assert report["unmet_required_types"] == []

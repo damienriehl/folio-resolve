@@ -7,6 +7,7 @@ import json
 import sys
 from collections import Counter
 from collections.abc import Sequence
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from pathlib import Path
 from typing import TypedDict
@@ -15,7 +16,7 @@ from folio_eval.enrich_job_export import panel_job_lock, parse_job_cache
 from folio_eval.span_schema import LAYERS, Layer, Nonempty, SpanAnnotation, SpanDocument
 from pydantic import TypeAdapter
 
-DEFAULT_MAX_SHARE = 0.35
+DEFAULT_MAX_SHARE = Decimal("0.35")
 
 
 class DocumentStats(TypedDict):
@@ -137,15 +138,19 @@ def build_review_plan(
     output: Path,
     budget: int,
     *,
-    max_share: float = DEFAULT_MAX_SHARE,
+    max_share: Decimal | float | str = DEFAULT_MAX_SHARE,
     require_types: Sequence[str] = (),
 ) -> ReviewPlan:
     """Budget one decision per disagreement or single-source tag in the ranked jobs."""
     if budget < 0:
         raise ValueError("--budget must be nonnegative")
-    if not 0 <= max_share <= 1:
+    try:
+        share = Decimal(str(max_share))
+    except InvalidOperation as exc:
+        raise ValueError("--max-share must be a decimal between 0 and 1") from exc
+    if not share.is_finite() or not 0 <= share <= 1:
         raise ValueError("--max-share must be between 0 and 1")
-    family_limit = int(Fraction(str(max_share)) * budget)
+    family_limit = int(Fraction(share) * budget)
     documents: dict[str, DocumentStats] = {}
     with panel_job_lock(output, shared=True):
         jobs = output / "jobs"
@@ -196,7 +201,7 @@ def build_review_plan(
         })
     return {
         "budget": budget,
-        "max_share": max_share,
+        "max_share": float(share),
         "documents": dict(sorted(documents.items())),
         "incomplete": sorted(incomplete),
         "unmet_required_types": sorted(set(required) - reserved.keys()),
@@ -253,11 +258,11 @@ def main() -> None:
     parser.add_argument("--panel-output", type=Path, required=True)
     parser.add_argument("--budget", type=int, default=180, help="Maximum review decisions (default 180)")
     parser.add_argument(
-        "--max-share", type=float, default=DEFAULT_MAX_SHARE,
+        "--max-share", default=DEFAULT_MAX_SHARE,
         help="Maximum fraction of the decision budget per document family (default %(default)s)",
     )
     parser.add_argument(
-        "--require-types", nargs="+", default=[], metavar="TYPE",
+        "--require-types", action="extend", nargs="+", default=[], metavar="TYPE",
         help="Reserve a queued section for each available type within budget and family limits",
     )
     args = parser.parse_args()

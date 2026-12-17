@@ -33,20 +33,15 @@ from folio_eval.panel_tag import (
 )
 from folio_eval.resolve_labels import folio_cache_file
 from folio_eval.span_ontology import has_definition, load_snapshot
-from folio_eval.span_schema import Layer, Nonempty, SpanAnnotation, SpanDocument
+from folio_eval.span_schema import Layer, SpanAnnotation, SpanDocument
 from folio_eval.span_score import Counts, score_passage_report
 from folio_eval.synthetic_checkpoint import _atomic_write, fsync_directory
 from folio_eval.verifier_collect import Runner
-from pydantic import Field, TypeAdapter
+from pydantic import TypeAdapter
 
 DEFAULT_TEMPLATE = Path(__file__).parent / "spanbench/h0/prompt_template_v2.md"
 PUBLICATION_RECORD = ".job-publication.json"
 STAGED_JOB = ".staged-job.tmp"
-
-
-class PanelInputDocument(SpanDocument):
-    # Family is planner metadata. Exclude it from prompts and checkpoint fingerprints.
-    family: Nonempty | None = Field(default=None, exclude=True)
 
 
 def _valid_staged_job(staged: Path, job_id: str, document_id: str) -> bool:
@@ -279,7 +274,7 @@ def run_panel(
                 for source, tags in votes.items():
                     predictions[source].extend(tags)
             metadata: dict[str, object] = {"reply_completion": reply_completion}
-            if isinstance(document, PanelInputDocument) and document.family is not None:
+            if document.family is not None:
                 metadata["family"] = document.family
             job = enrich_job(
                 document,
@@ -369,7 +364,7 @@ def main() -> None:
         help="Rebuild review jobs and reports from stored raw replies using the original inputs",
     )
     args = parser.parse_args()
-    documents = TypeAdapter(list[PanelInputDocument]).validate_json(args.documents.read_bytes())
+    documents = TypeAdapter(list[SpanDocument]).validate_json(args.documents.read_bytes())
     gold = (
         TypeAdapter(dict[str, set[str]]).validate_json(args.passage_gold.read_bytes())
         if args.passage_gold

@@ -3,6 +3,7 @@ import json
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from pathlib import Path
 from select import select
 from threading import Event
@@ -213,7 +214,7 @@ def test_native_review_export_recovers_original_votes_and_clears_rejected_final_
     export = {
         "job_id": job["id"],
         "document_id": DOC.document_id,
-        "job_content": panel_job["cache"]["job_content"],
+        "job_content": job["result"]["metadata"]["review_source"],
         "tags": [
             {
                 "job_id": job["id"],
@@ -273,14 +274,10 @@ def test_native_review_exports_load_both_current_and_superseded_jobs(tmp_path):
 def native_export(document, job):
     cache = job["cache"]
     job_id = cache["jobId"]
-    body = {key: value for key, value in cache["job"].items() if key != "id"}
     return {
         "job_id": job_id,
         "document_id": document.document_id,
-        "job_content": {
-            "sha256": hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest(),
-            "placement_version": body["result"]["metadata"].get("placement_version"),
-        },
+        "job_content": deepcopy(cache["job"]["result"]["metadata"]["review_source"]),
         "tags": [
             {
                 "job_id": job_id,
@@ -302,24 +299,150 @@ def native_export(document, job):
 
 
 @pytest.mark.parametrize("empty", [False, True], ids=["with-tags", "empty"])
-@pytest.mark.parametrize("marker", ["missing", "digest", "version"])
+@pytest.mark.parametrize("marker", ["missing", "digest", "version", "document", "completion", "null", "saved-digest"])
 def test_review_snapshot_requires_matching_job_content(tmp_path, empty, marker):
     from folio_eval.verdict_check import load_review_snapshots
 
     job = enrich_job(DOC, [] if empty else [tag()], card, ontology_sha256=HASH, is_class=lambda _: True)
     export = native_export(DOC, job)
-    job_id = export["job_id"]
-    (tmp_path / f"{job_id}.json").write_text(json.dumps(job))
+    cache = job["cache"]
+    saved = cache["job"]
+    saved_marker = saved["result"]["metadata"]["review_source"]
     if marker == "missing":
         del export["job_content"]
+        # A historical job with no marker still needs a matching marker in the export.
+        del saved["result"]["metadata"]["review_source"]
+        del saved["id"]
+        export["job_id"] = cache["jobId"] = saved["id"] = job_content_id(saved)
     elif marker == "digest":
         export["job_content"]["sha256"] = "0" * 64
-    else:
+    elif marker == "version":
         export["job_content"]["placement_version"] -= 1
+    elif marker == "document":
+        export["job_content"]["document_id"] = "another-document"
+    elif marker == "completion":
+        export["job_content"]["reply_completion"] = {"first": True}
+    elif marker == "null":
+        export["job_content"] = None
+    else:
+        del export["job_content"]
+        saved_marker["sha256"] = "0" * 64
+    job_id = export["job_id"]
+    (tmp_path / f"{job_id}.json").write_text(json.dumps(job))
     snapshot = tmp_path / "review.json"
     snapshot.write_text(json.dumps(export))
     with pytest.raises(ValueError, match=rf"{job_id}.*job.content marker"):
         load_review_snapshots([snapshot], tmp_path, {DOC.document_id: DOC}, HASH)
+
+
+@pytest.mark.parametrize("empty", [False, True], ids=["with-tags", "empty"])
+def test_native_export_without_echo_binds_to_the_saved_job(tmp_path, empty):
+    job = enrich_job(DOC, [] if empty else [tag()], card, ontology_sha256=HASH, is_class=lambda _: True)
+    export = native_export(DOC, job)
+    (tmp_path / f"{export['job_id']}.json").write_text(json.dumps(job))
+    del export["job_content"]
+    documents = {DOC.document_id: DOC}
+    assert review_export_annotations(export, tmp_path, documents, HASH) == (
+        [] if empty else [tag(final="claim")]
+    )
+
+    if not empty:
+        export["tags"].clear()
+        with pytest.raises(ValueError, match="missing panel tags"):
+            review_export_annotations(export, tmp_path, documents, HASH)
+
+
+def test_native_export_without_echo_refuses_a_partial_job_with_reviewed_tags(tmp_path):
+    job = enrich_job(
+        DOC, [tag()], card, ontology_sha256=HASH, is_class=lambda _: True,
+        additional_metadata={"reply_completion": {"first": True, "second": None}},
+    )
+    export = native_export(DOC, job)
+    del export["job_content"]
+    (tmp_path / f"{export['job_id']}.json").write_text(json.dumps(job))
+    with pytest.raises(ValueError, match=rf"{DOC.document_id}: second: missing"):
+        review_export_annotations(export, tmp_path, {DOC.document_id: DOC}, HASH)
+
+
+@pytest.mark.parametrize(
+    ("completion", "message"),
+    [
+        ({"first": False, "second": False}, "first: failed, second: failed"),
+        ({"first": True, "second": None}, "second: missing"),
+        ({"first": True, "second": True}, None),
+    ],
+    ids=["failed", "missing", "success"],
+)
+@pytest.mark.parametrize("entry_point", ["importer", "run_span_score", "run_verdict_check"])
+def test_empty_review_coverage_requires_no_failed_or_missing_sources(
+    tmp_path, monkeypatch, capsys, entry_point, completion, message,
+):
+    from importlib import import_module
+
+    def save(filename, payload):
+        path = tmp_path / filename
+        path.write_text(json.dumps(payload))
+        return str(path)
+
+    job = enrich_job(
+        DOC, [], card, ontology_sha256=HASH, is_class=lambda _: True,
+        additional_metadata={"reply_completion": completion},
+    )
+    export = native_export(DOC, job)
+    save(f"{export['job_id']}.json", job)
+    if entry_point == "importer":
+        if message:
+            with pytest.raises(ValueError, match=rf"{DOC.document_id}.*{message}"):
+                review_export_annotations(export, tmp_path, {DOC.document_id: DOC}, HASH)
+        else:
+            assert review_export_annotations(export, tmp_path, {DOC.document_id: DOC}, HASH) == []
+        return
+
+    cli = import_module(entry_point)
+    document = DOC.model_dump(mode="json")
+    if message is None:
+        document["family"] = "filing"
+    argv = [
+        entry_point, "--documents", save("documents.json", [document]),
+        "--panel-jobs", str(tmp_path),
+    ]
+    review = save("review.json", export)
+    output = tmp_path / "verdicts"
+    if entry_point == "run_span_score":
+        argv += [
+            "--gold-mode", "review", "--gold", review, "--allow-unreviewed",
+            "--predictions", save("predictions.json", [tag().model_dump(mode="json")]),
+        ]
+        monkeypatch.setattr(cli, "has_definition", lambda *_: True)
+        monkeypatch.setattr(cli, "immediate_neighbors", lambda *_: set())
+    else:
+        ontology = tmp_path / "ontology.owl"
+        ontology.touch()
+        argv += [
+            "--verdicts", review, "--output", str(output),
+            "--runner", "codex", "--model", "fake", "--ontology", str(ontology),
+        ]
+        monkeypatch.setattr(
+            cli, "LookupCodexRunner",
+            lambda _: lambda *_: pytest.fail("empty reviews cannot trigger model calls"),
+        )
+    monkeypatch.setattr(cli, "load_snapshot", lambda _: (None, HASH))
+    monkeypatch.setattr(sys, "argv", argv)
+
+    if message:
+        with pytest.raises(SystemExit) as error:
+            cli.main()
+        assert error.value.code == 2
+        assert f"{DOC.document_id}: {message}" in capsys.readouterr().err
+        assert not output.exists()
+    else:
+        cli.main()
+        if entry_point == "run_span_score":
+            report = json.loads(capsys.readouterr().out)
+            assert report["unreviewed_documents"] == []
+            assert report["strict"]["overall"]["fp"] == 1
+        else:
+            assert (output / "verdict-check.json").is_file()
 
 
 @pytest.mark.parametrize(
@@ -965,7 +1088,9 @@ def test_questioned_verdict_metadata_is_included_in_job_id(tmp_path):
         result = cache["job"]["result"]
         assert result["metadata"]["questioned_verdicts"][0]["final_concept"] == final
         assert result["metadata"]["verdict_review_keys"]
-        body = {key: value for key, value in cache["job"].items() if key != "id"}
+        body = deepcopy(cache["job"])
+        del body["id"]
+        del body["result"]["metadata"]["review_source"]["sha256"]
         digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
         assert job_id == str(uuid5(NAMESPACE_URL, f"folio/spanbench/{json.dumps(digest)}"))
         assert result["metadata"]["placement_version"] == PLACEMENT_VERSION
@@ -1016,7 +1141,7 @@ def test_astral_before_span_round_trips_through_review_offsets(tmp_path):
     export = {
         "job_id": job_id,
         "document_id": doc.document_id,
-        "job_content": job["cache"]["job_content"],
+        "job_content": native["result"]["metadata"]["review_source"],
         "tags": [
             {
                 "job_id": job_id,

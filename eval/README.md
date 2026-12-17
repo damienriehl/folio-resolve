@@ -34,6 +34,38 @@ enforces it; run it on any new committed artifact. Original workbooks live outsi
 Launchers: `eval/run_{score,baseline,audit,experiment,downstream}.py`, `eval/build_gold.py`.
 Regenerating the audit packet: always pass `--clusters eval/data/reports/clusters_v2.jsonl`.
 
+## Review-set job contract
+
+- **Panel job file.** The binding marker is the object at
+  `cache.job.result.metadata.review_source`. It contains `sha256` (the lowercase
+  SHA-256 digest of the original job body), `placement_version` (an integer),
+  `document_id` (a string), and `reply_completion` (an object keyed by every
+  configured panel source). A source value of `true` means success, including
+  zero tags, `false` means failure, and `null` means the reply is missing. The
+  completion map matches `cache.job.result.metadata.reply_completion`. The
+  digest is computed from `cache.job` with `id` and the marker's `sha256`
+  omitted, using UTF-8 and Python's `json.dumps(body, sort_keys=True)`. The
+  exporter pin `0b87d1a2af8be0920c85e6d3f5afae53fa4d0dbb` declares `Job.result`
+  as `JobResult` and `JobResult.metadata` as a plain dict in
+  `backend/app/models/job.py`. The marker round-trips through those fields
+  without a schema change.
+- **Folio-enrich.** On import, retain `job.result.metadata.review_source`
+  unchanged through every job write, including review edits and serialization.
+  Return that same object as the top-level `job_content` key of every native
+  review export for the job, alongside `job_id`, `document_id`, and `tags`.
+  Include it when `tags` is empty and preserve the original digest.
+- **Review importer.** Supply the original exported job file through
+  `--panel-jobs`. The importer validates the job ID, document, text, ontology,
+  placement version, marker, and all review rows against that original. If the
+  export includes `job_content`, it must match the saved marker exactly. When
+  an older app build omits the key, the importer uses the saved marker and
+  performs the same job and row checks. A present null or mismatched marker is
+  refused. Historical jobs can still bind using the legacy `cache.job_content`
+  or a matching legacy export echo. The importer and both downstream commands
+  refuse gold coverage if any recorded source failed or is missing, identifying
+  the document and affected sources. An empty snapshot from a successful panel
+  job counts as coverage.
+
 ## Content-free campaign readiness
 
 `check_campaign_readiness.py` summarizes an **explicitly supplied, sanitized attestation

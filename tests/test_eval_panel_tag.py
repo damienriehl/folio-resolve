@@ -1245,12 +1245,12 @@ def test_panel_job_completion_distinguishes_failed_replies_from_zero_tags(owl_fi
 
     def run(prompt, cwd):
         prompts.append(prompt)
-        assert "family" not in prompt
+        assert "family" not in prompt and "filing" not in prompt
         if "doc-0" in prompt:
             return RunnerReply('{"tags": [], "error": "unavailable"}')
         return FakeRunner([])(prompt, cwd)
 
-    failed = panel.PanelInputDocument(document_id="doc-0", document_type="brief", text="Claim", family="filing")
+    failed = SpanDocument(document_id="doc-0", document_type="brief", text="Claim", family="filing")
     output = tmp_path / "panel"
     panel.run_panel(
         [failed, document(1, "Claim")],
@@ -1274,6 +1274,9 @@ def test_panel_job_completion_distinguishes_failed_replies_from_zero_tags(owl_fi
     assert empty_stats["reply_completion"] == {"a": True, "b": True}
     assert plan["incomplete"] == ["doc-0"]
     assert plan["review_queue"] == []
+    for path in (output / "jobs").glob("*.json"):
+        marker = json.loads(path.read_bytes())["cache"]["job"]["result"]["metadata"]["review_source"]
+        assert marker["reply_completion"] == plan["documents"][marker["document_id"]]["reply_completion"]
 
 
 @pytest.mark.parametrize(

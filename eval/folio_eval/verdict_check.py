@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from .concept_card import ConceptCard
 from .enrich_job_export import (
+    REVIEW_SOURCE_KEY,
     enrich_job,
     enrich_tag_id,
     job_content_id,
@@ -144,6 +145,37 @@ def _effective_verdict(
     return ("confirmed" if final == expected.primary.folio_iri else "swapped"), final
 
 
+def _require_reviewable_job(export: _ReviewExport, cache: Mapping[str, Any]) -> None:
+    job_id = str(export.job_id)
+    job = cache["job"]
+    metadata = job["result"]["metadata"]
+    completion = TypeAdapter(dict[Nonempty, bool | None]).validate_python(
+        metadata.get("reply_completion", {}), strict=True,
+    )
+    incomplete = [
+        f"{source}: {'missing' if done is None else 'failed'}"
+        for source, done in sorted(completion.items())
+        if done is not True
+    ]
+    if incomplete:
+        raise ValueError(f"incomplete panel job for {export.document_id}: {', '.join(incomplete)}")
+
+    expected = job_content_marker(job)
+    if REVIEW_SOURCE_KEY in metadata:
+        markers = [metadata[REVIEW_SOURCE_KEY]]
+    else:
+        # Preserve historical snapshots whose jobs predate metadata.review_source.
+        expected = {key: expected[key] for key in ("sha256", "placement_version")}
+        markers = [cache["job_content"]] if "job_content" in cache else []
+    if "job_content" in export.model_fields_set:
+        markers.append(export.job_content)
+    if not markers:
+        raise ValueError(f"job {job_id} is missing its job content marker. Re-export the review.")
+    expected_json = json.dumps(expected, sort_keys=True)
+    if any(json.dumps(marker, sort_keys=True) != expected_json for marker in markers):
+        raise ValueError(f"job {job_id} has a mismatched job content marker. Re-export the review.")
+
+
 def _bind_review_export(
     export: _ReviewExport,
     panel_jobs: Path | None,
@@ -176,15 +208,7 @@ def _bind_review_export(
         raise ValueError(f"panel job input changed for {document.document_id}")
     if "questioned_verdicts" in metadata:
         raise ValueError(f"job {job_id} is a verdict-check job. Supply the original panel job.")
-    marker = export.job_content
-    if marker is None:
-        raise ValueError(f"job {job_id} is missing its job content marker. Re-export the review.")
-    if (
-        not isinstance(marker, dict)
-        or type(marker.get("placement_version")) is not int
-        or marker != job_content_marker(job)
-    ):
-        raise ValueError(f"job {job_id} has a mismatched job content marker. Re-export the review.")
+    _require_reviewable_job(export, cache)
     originals = {
         enrich_tag_id(job["review_set"], tag.key, metadata.get("tag_id_namespace")): tag
         for tag in TypeAdapter(list[SpanAnnotation]).validate_python(metadata["span_annotations"])
@@ -255,10 +279,7 @@ def load_review_snapshots(
     documents: Mapping[str, SpanDocument],
     ontology_sha256: str,
 ) -> dict[str, list[SpanAnnotation]]:
-    """Read snapshots keyed by document, including empty snapshots.
-
-    Capture the original job cache's ``job_content`` in the snapshot at review export.
-    """
+    """Read snapshots keyed by document, including empty snapshots."""
     snapshots: dict[str, tuple[Path, _ReviewExport]] = {}
     for path in paths:
         try:

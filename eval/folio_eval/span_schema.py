@@ -22,6 +22,8 @@ class SpanDocument(SpanRecord):
     document_id: Nonempty
     document_type: Nonempty
     text: str
+    # Keep review-planning metadata out of serialized prompts and fingerprints.
+    family: Nonempty | None = Field(default=None, exclude=True)
 
 
 class RejectedCandidate(SpanRecord):
