@@ -30,7 +30,20 @@ def _id(key: object) -> str:
 
 def job_content_id(body: Mapping[str, Any]) -> str:
     """Identify the complete job body before the ID is added."""
-    return _id(hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest())
+    return _id(_job_content_digest(body))
+
+
+def _job_content_digest(body: Mapping[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+
+
+def job_content_marker(job: Mapping[str, Any]) -> dict[str, object]:
+    """Capture the original job content for export with the review snapshot."""
+    body = {key: value for key, value in job.items() if key != "id"}
+    return {
+        "sha256": _job_content_digest(body),
+        "placement_version": body["result"]["metadata"].get("placement_version"),
+    }
 
 
 def require_current_placement_version(job_id: str, metadata: Mapping[str, object]) -> None:
@@ -282,10 +295,12 @@ def enrich_job(
             if link["annotation_id"] is not None:
                 link["annotation_id"] = ids[link["annotation_id"]]
     job["result"]["metadata"]["tag_id_namespace"] = namespace
-    job_id = job_content_id(job)
+    marker = job_content_marker(job)
+    job_id = _id(marker["sha256"])
     return {
         "cache": {
             "jobId": job_id,
+            "job_content": marker,
             "normalizedText": document.text,
             "job": {"id": job_id, **job},
         },

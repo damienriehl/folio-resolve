@@ -1,6 +1,10 @@
 {
   "job_id": "5308c38e-73ff-52d0-9f1c-6d33259dc8de",
   "document_id": "motion",
+  "job_content": {
+    "sha256": "2d4c1b3fa02d235414db6ba64aa8de4897aa84acd253dfb1227cdbdbfcd3b171",
+    "placement_version": 1
+  },
   "tags": [
     {
       "job_id": "5308c38e-73ff-52d0-9f1c-6d33259dc8de",

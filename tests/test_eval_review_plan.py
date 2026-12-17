@@ -6,6 +6,22 @@ from folio_eval.enrich_job_export import enrich_job
 from folio_eval.span_schema import SpanAnnotation, SpanDocument
 
 
+def save_job(directory, document_id, words, rows, *, name=None, document_type="brief", **metadata):
+    doc = SpanDocument(document_id=document_id, document_type=document_type, text=" ".join(["word"] * words))
+    tags = [
+        SpanAnnotation(
+            document_id=document_id, start=0, end=4, layer=layer, concept=f"concept{index}",
+            confidence=0.9, review_priority=priority,
+        )
+        for index, (layer, priority) in enumerate(rows)
+    ]
+    job = enrich_job(
+        doc, tags, lambda iri: ConceptCard(iri, iri.title(), None, (), None, (), (), (), ()),
+        ontology_sha256="a" * 64, is_class=lambda _: True, additional_metadata=metadata,
+    )
+    (directory / f"{name or job['cache']['jobId']}.json").write_text(json.dumps(job))
+
+
 @pytest.fixture
 def panel_output(tmp_path):
     jobs = tmp_path / "jobs"
@@ -13,25 +29,13 @@ def panel_output(tmp_path):
     archive = tmp_path / "superseded"
     archive.mkdir()
 
-    def card(iri):
-        return ConceptCard(iri, iri.title(), None, (), None, (), (), (), ())
-
-    def save(directory, document_id, words, rows):
-        doc = SpanDocument(document_id=document_id, document_type="brief", text=" ".join(["word"] * words))
-        tags = [
-            SpanAnnotation(
-                document_id=document_id, start=0, end=4, layer=layer, concept=f"concept{index}",
-                confidence=0.9, review_priority=priority,
-            )
-            for index, (layer, priority) in enumerate(rows)
-        ]
-        job = enrich_job(doc, tags, card, ontology_sha256="a" * 64, is_class=lambda _: True)
-        (directory / f"{job['cache']['jobId']}.json").write_text(json.dumps(job))
+    def save(directory, document_id, words, rows, *, name=None):
+        save_job(directory, document_id, words, rows, name=name, reply_completion={"a": True, "b": True})
 
     mixed = [("class", "agreement"), ("class", "disagreement"), ("property", "single_source"),
              ("individual", "disagreement")]
-    save(jobs, "z-tied", 10, mixed)
-    save(jobs, "a-tied", 20, mixed * 2)
+    save(jobs, "z-tied", 10, mixed, name="01")
+    save(jobs, "a-tied", 20, mixed * 2, name="02")
     save(jobs, "longer", 50, mixed * 3)
     save(jobs, "agreed-only", 20, [("class", "agreement")])
     save(jobs, "empty", 0, [])
@@ -45,7 +49,8 @@ def test_review_plan_ranks_by_density_and_caps_final_document(panel_output, monk
 
     import run_review_plan as cli
 
-    monkeypatch.setattr(sys, "argv", ["run_review_plan", "--panel-output", str(panel_output), "--budget", "7"])
+    monkeypatch.setattr(sys, "argv", ["run_review_plan", "--panel-output", str(panel_output), "--budget", "7",
+                                    "--max-share", "1"])
     cli.main()
     captured = capsys.readouterr()
     report = json.loads(captured.out)
@@ -88,3 +93,91 @@ def test_review_plan_default_and_zero_budget(panel_output, monkeypatch, capsys):
     assert zero_budget["budget"] == 0
     assert zero_budget["documents"] == report["documents"]
     assert zero_budget["review_queue"] == []
+
+
+def test_review_plan_excludes_incomplete_jobs_with_matching_tag_counts(tmp_path, monkeypatch, capsys):
+    import sys
+
+    import run_review_plan as cli
+
+    jobs = tmp_path / "jobs"
+    jobs.mkdir()
+    one_tag = [("class", "single_source")]
+    save_job(jobs, "failed-one", 1, one_tag, reply_completion={"a": True, "b": False})
+    save_job(jobs, "success-one", 2, one_tag, reply_completion={"a": True, "b": True})
+    save_job(jobs, "failed-two", 1, [], reply_completion={"a": False, "b": False})
+    save_job(jobs, "success-zero", 1, [], reply_completion={"a": True, "b": True})
+    save_job(jobs, "missing-one", 1, one_tag, reply_completion={"a": True, "b": None})
+    save_job(jobs, "unknown", 1, one_tag)
+
+    monkeypatch.setattr(sys, "argv", ["run_review_plan", "--panel-output", str(tmp_path), "--budget", "1",
+                                    "--max-share", "1"])
+    cli.main()
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+    docs = report["documents"]
+    assert docs["failed-one"]["tag_counts"] == docs["success-one"]["tag_counts"]
+    assert docs["failed-two"]["tag_counts"] == docs["success-zero"]["tag_counts"]
+    assert docs["failed-one"]["reply_completion"] == {"a": True, "b": False}
+    assert docs["failed-two"]["reply_completion"] == {"a": False, "b": False}
+    assert docs["success-zero"]["reply_completion"] == {"a": True, "b": True}
+    assert docs["missing-one"]["reply_completion"] == {"a": True, "b": None}
+    assert docs["unknown"]["reply_completion"] == {}
+    assert report["incomplete"] == ["failed-one", "failed-two", "missing-one", "unknown"]
+    assert [row["document_id"] for row in report["review_queue"]] == ["success-one"]
+    assert "Incomplete" in captured.err and "b: missing" in captured.err
+
+
+def test_review_plan_refuses_verdict_check_jobs_before_reading_tags(tmp_path):
+    from run_review_plan import build_review_plan
+
+    jobs = tmp_path / "jobs"
+    jobs.mkdir()
+    save_job(jobs, "checked", 1, [("class", None)], name="checked", questioned_verdicts=[])
+    with pytest.raises(ValueError, match=r"checked\.json.*verdict-check job.*original panel job"):
+        build_review_plan(tmp_path, budget=7)
+
+
+def test_review_plan_default_family_share_counts_sections_together(tmp_path):
+    from run_review_plan import build_review_plan
+
+    jobs = tmp_path / "jobs"
+    jobs.mkdir()
+    successful = {"a": True, "b": True}
+    row = [("class", "single_source")]
+    save_job(jobs, "contract-preamble-A", 1, row * 4, family="signed_agreement", reply_completion=successful)
+    save_job(jobs, "schedule-B", 2, row * 6, family="signed_agreement", reply_completion=successful)
+    save_job(jobs, "contract-preamble-C", 3, row * 8, reply_completion=successful)
+    save_job(jobs, "contract-schedule-D", 4, row * 8, reply_completion=successful)
+
+    report = build_review_plan(tmp_path, budget=20)
+    assert report["max_share"] == 0.35
+    assert [(row["document_id"], row["decisions"]) for row in report["review_queue"]] == [
+        ("contract-preamble-A", 4), ("schedule-B", 3), ("contract-preamble-C", 7), ("contract-schedule-D", 6),
+    ]
+
+
+def test_review_plan_reserves_required_types_without_changing_family_caps(tmp_path, monkeypatch, capsys):
+    import sys
+
+    import run_review_plan as cli
+
+    jobs = tmp_path / "jobs"
+    jobs.mkdir()
+    successful = {"a": True, "b": True}
+    row = [("class", "single_source")]
+    save_job(jobs, "dense", 1, row * 3, family="shared", reply_completion=successful)
+    save_job(jobs, "alternate-brief", 4, row, reply_completion=successful)
+    save_job(jobs, "only-motion", 6, row, document_type="motion", family="shared", reply_completion=successful)
+    save_job(jobs, "other", 2, row * 2, document_type="order", reply_completion=successful)
+    monkeypatch.setattr(sys, "argv", ["run_review_plan", "--panel-output", str(tmp_path), "--budget", "3",
+                                    "--max-share", "0.34", "--require-types", "brief", "motion", "missing"])
+    cli.main()
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+    assert report["unmet_required_types"] == ["missing"]
+    assert [(row["document_id"], row["decisions"], row["running_total"]) for row in report["review_queue"]] == [
+        ("other", 1, 1), ("alternate-brief", 1, 2), ("only-motion", 1, 3),
+    ]
+    cli.main()
+    assert capsys.readouterr() == captured

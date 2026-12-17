@@ -213,6 +213,7 @@ def test_native_review_export_recovers_original_votes_and_clears_rejected_final_
     export = {
         "job_id": job["id"],
         "document_id": DOC.document_id,
+        "job_content": panel_job["cache"]["job_content"],
         "tags": [
             {
                 "job_id": job["id"],
@@ -270,10 +271,16 @@ def test_native_review_exports_load_both_current_and_superseded_jobs(tmp_path):
 
 
 def native_export(document, job):
-    job_id = job["cache"]["jobId"]
+    cache = job["cache"]
+    job_id = cache["jobId"]
+    body = {key: value for key, value in cache["job"].items() if key != "id"}
     return {
         "job_id": job_id,
         "document_id": document.document_id,
+        "job_content": {
+            "sha256": hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest(),
+            "placement_version": body["result"]["metadata"].get("placement_version"),
+        },
         "tags": [
             {
                 "job_id": job_id,
@@ -292,6 +299,27 @@ def native_export(document, job):
             for row in job["cache"]["job"]["result"]["annotations"]
         ],
     }
+
+
+@pytest.mark.parametrize("empty", [False, True], ids=["with-tags", "empty"])
+@pytest.mark.parametrize("marker", ["missing", "digest", "version"])
+def test_review_snapshot_requires_matching_job_content(tmp_path, empty, marker):
+    from folio_eval.verdict_check import load_review_snapshots
+
+    job = enrich_job(DOC, [] if empty else [tag()], card, ontology_sha256=HASH, is_class=lambda _: True)
+    export = native_export(DOC, job)
+    job_id = export["job_id"]
+    (tmp_path / f"{job_id}.json").write_text(json.dumps(job))
+    if marker == "missing":
+        del export["job_content"]
+    elif marker == "digest":
+        export["job_content"]["sha256"] = "0" * 64
+    else:
+        export["job_content"]["placement_version"] -= 1
+    snapshot = tmp_path / "review.json"
+    snapshot.write_text(json.dumps(export))
+    with pytest.raises(ValueError, match=rf"{job_id}.*job.content marker"):
+        load_review_snapshots([snapshot], tmp_path, {DOC.document_id: DOC}, HASH)
 
 
 @pytest.mark.parametrize(
@@ -333,6 +361,7 @@ def test_native_review_refuses_changed_candidates(tmp_path, case, message):
         # Isolate candidate binding even if an export also rewrites tag IDs.
         stale["tags"][0]["tag_id"] = row["tag_id"]
         stale["job_id"] = stale["tags"][0]["job_id"] = export["job_id"]
+        stale["job_content"] = export["job_content"]
         export = stale
     elif case == "changed-label":
         row["original_record"]["primary"]["folio_label"] = "A different claim"
@@ -376,6 +405,9 @@ def test_legacy_review_cannot_rebind_when_spans_and_candidates_are_identical(tmp
     (tmp_path / f"{current_export['job_id']}.json").write_text(json.dumps(current))
     export["job_id"] = old_row["job_id"] = current_export["job_id"]
 
+    with pytest.raises(ValueError, match=rf"{export['job_id']}.*mismatched job content marker"):
+        review_export_annotations(export, tmp_path, {DOC.document_id: DOC}, HASH)
+    export["job_content"] = current_export["job_content"]
     with pytest.raises(ValueError, match="does not match original panel tag"):
         review_export_annotations(export, tmp_path, {DOC.document_id: DOC}, HASH)
     assert old_row["tag_id"] != current_row["tag_id"]
@@ -984,6 +1016,7 @@ def test_astral_before_span_round_trips_through_review_offsets(tmp_path):
     export = {
         "job_id": job_id,
         "document_id": doc.document_id,
+        "job_content": job["cache"]["job_content"],
         "tags": [
             {
                 "job_id": job_id,

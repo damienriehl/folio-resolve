@@ -800,20 +800,72 @@ def test_failed_first_job_sync_leaves_no_visible_job(tmp_path, monkeypatch):
     assert not list(jobs.glob("*.json"))
 
 
+@pytest.mark.parametrize("sync_failure", ["jobs", "superseded"])
+def test_recovery_archives_predecessor_of_already_visible_replacement(tmp_path, monkeypatch, sync_failure):
+    import run_panel_tag as panel
+
+    jobs = tmp_path / "jobs"
+    jobs.mkdir()
+    archive = tmp_path / "superseded"
+    archive.mkdir()
+    current = jobs / "replacement.json"
+    prior = jobs / "prior.json"
+    current.write_text("replacement")
+    prior.write_text("predecessor")
+    record = tmp_path / panel.PUBLICATION_RECORD
+    record.write_text(json.dumps({
+        "replacement": current.name,
+        "document_id": "doc-0",
+        "predecessors": [prior.name],
+    }))
+    original_sync = panel.fsync_directory
+
+    def fail_sync(directory):
+        if directory.name == sync_failure:
+            raise OSError("injected directory sync failure")
+        original_sync(directory)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(panel, "fsync_directory", fail_sync)
+        with pytest.raises(OSError, match="injected directory sync failure"):
+            panel._recover_publication(tmp_path)
+    assert record.is_file()
+    assert list(jobs.glob("*.json")) == [current]
+    assert (archive / prior.name).read_text() == "predecessor"
+    panel._recover_publication(tmp_path)
+    assert not record.exists()
+    assert list(jobs.glob("*.json")) == [current]
+    assert current.read_text() == "replacement"
+    assert (archive / prior.name).read_text() == "predecessor"
+
+
+def test_publisher_names_malformed_predecessor(tmp_path):
+    import run_panel_tag as panel
+
+    jobs = tmp_path / "jobs"
+    jobs.mkdir()
+    broken = jobs / "bad.json"
+    broken.write_text(json.dumps({"cache": {"job": {"result": []}}}))
+    job = {"cache": {"jobId": "replacement"}}
+    with pytest.raises(ValueError, match=rf"{broken.name}.*result.*object"):
+        panel._publish_job(tmp_path, "doc-0", job)
+    assert list(jobs.iterdir()) == [broken]
+
+
 @pytest.mark.parametrize(
     ("has_prior", "damage", "finish"),
     [
         (True, "", True), (True, "invalid", False), (True, "missing", False), (False, "", True),
-        (False, "after-rename", False), (True, "after-rename", False),
-        (True, "preexisting", False),
-        (False, "legacy-after-rename", False),
+        (False, "after-rename", True), (True, "after-rename", True),
+        (True, "preexisting", True),
+        (False, "legacy-after-rename", True),
         (True, "legacy-after-rename", True),
     ],
     ids=[
         "finish-replacement", "restore-on-invalid-stage", "restore-on-missing-stage", "finish-first",
-        "restore-first-on-recovery-sync-failure", "restore-prior-on-recovery-sync-failure",
+        "retry-first-on-recovery-sync-failure", "retry-replacement-on-recovery-sync-failure",
         "keep-preexisting-replacement-on-recovery-sync-failure",
-        "remove-legacy-first-replacement-on-recovery-sync-failure",
+        "retry-legacy-first-replacement-on-recovery-sync-failure",
         "retry-legacy-replacement-on-recovery-sync-failure",
     ],
 )
@@ -926,25 +978,14 @@ panel._publish_job(output, "doc-0", job)
             fault.setattr(panel, "fsync_directory", fail_sync)
             with pytest.raises(OSError, match="injected recovery sync failure"):
                 restart()
-        if has_prior and damage == "legacy-after-rename":
-            assert {path.name for path in jobs.glob("*.json")} == {new_name}
-            assert json.loads((jobs / new_name).read_bytes()) == replacement
+        assert {path.name for path in jobs.glob("*.json")} == {new_name}
+        assert json.loads((jobs / new_name).read_bytes()) == replacement
+        if has_prior:
             assert json.loads((archive / prior_name).read_bytes()) == prior
-            assert (tmp_path / panel.PUBLICATION_RECORD).is_file()
         else:
-            assert {path.name for path in jobs.glob("*.json")} == (
-                ({prior_name} if has_prior else set())
-                | ({new_name} if damage == "preexisting" else set())
-            )
-            if has_prior:
-                assert json.loads((jobs / prior_name).read_bytes()) == prior
-            if damage == "preexisting":
-                assert json.loads((jobs / new_name).read_bytes()) == replacement
             assert not (archive / prior_name).exists()
-            assert not (tmp_path / panel.PUBLICATION_RECORD).exists()
-            assert not (jobs / panel.STAGED_JOB).exists()
-            panel._publish_job(tmp_path, doc.document_id, replacement)
-        finish = True
+        assert (tmp_path / panel.PUBLICATION_RECORD).is_file()
+        assert not (jobs / panel.STAGED_JOB).exists()
 
     for _ in range(2):
         restart()
@@ -1195,6 +1236,46 @@ def test_fake_panel_end_to_end_writes_jobs_and_definition_split(ontology_file, t
     assert report["passage_strict"]["merged"]["by_definition"]["no_definition"]["fn"] == 1
 
 
+def test_panel_job_completion_distinguishes_failed_replies_from_zero_tags(owl_file, tmp_path, monkeypatch):
+    import run_panel_tag as panel
+    from run_review_plan import build_review_plan
+
+    monkeypatch.setattr(panel, "load_snapshot", lambda _: (None, HASH))
+    prompts = []
+
+    def run(prompt, cwd):
+        prompts.append(prompt)
+        assert "family" not in prompt
+        if "doc-0" in prompt:
+            return RunnerReply('{"tags": [], "error": "unavailable"}')
+        return FakeRunner([])(prompt, cwd)
+
+    failed = panel.PanelInputDocument(document_id="doc-0", document_type="brief", text="Claim", family="filing")
+    output = tmp_path / "panel"
+    panel.run_panel(
+        [failed, document(1, "Claim")],
+        {"a": run, "b": run},
+        ontology=owl_file,
+        template=TEMPLATE,
+        output=output,
+        model_identities={"a": "fake", "b": "fake"},
+        passage_gold={},
+    )
+    assert len(prompts) == 4
+    plan = build_review_plan(output, budget=10)
+    failed_stats = plan["documents"]["doc-0"]
+    empty_stats = plan["documents"]["doc-1"]
+    assert failed_stats["tag_counts"] == empty_stats["tag_counts"] == {
+        "agreed": 0, "single_source": 0, "disagreement": 0,
+    }
+    assert failed_stats["family"] == "filing"
+    assert empty_stats["family"] == "doc-1"
+    assert failed_stats["reply_completion"] == {"a": False, "b": False}
+    assert empty_stats["reply_completion"] == {"a": True, "b": True}
+    assert plan["incomplete"] == ["doc-0"]
+    assert plan["review_queue"] == []
+
+
 @pytest.mark.parametrize(
     ("raw_reply", "error"),
     [
@@ -1238,6 +1319,9 @@ def test_invalid_reply_retries_only_failed_source_and_excludes_incomplete_pair(
     replies = report["documents"]["doc-0"]["replies"]
     assert not replies["b"]["succeeded"] and replies["b"]["error"] == error
     assert replies["a"]["succeeded"] and replies["a"]["located"] == 1
+    job_id = report["documents"]["doc-0"]["job_id"]
+    job = json.loads((output / "jobs" / f"{job_id}.json").read_text())["cache"]["job"]
+    assert job["result"]["metadata"]["reply_completion"] == {"a": True, "b": False}
     assert any(
         json.loads(path.read_text())["replies"]["b"]["raw_reply"] == raw_reply
         for path in (output / "checkpoints").glob("*.json")

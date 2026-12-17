@@ -20,6 +20,7 @@ from .enrich_job_export import (
     enrich_job,
     enrich_tag_id,
     job_content_id,
+    job_content_marker,
     panel_job_lock,
     parse_job_cache,
     require_current_placement_version,
@@ -90,6 +91,7 @@ class _ExportTag(BaseModel):
 class _ReviewExport(BaseModel):
     job_id: UUID
     document_id: Nonempty
+    job_content: object = None
     tags: list[_ExportTag]
 
 
@@ -174,6 +176,15 @@ def _bind_review_export(
         raise ValueError(f"panel job input changed for {document.document_id}")
     if "questioned_verdicts" in metadata:
         raise ValueError(f"job {job_id} is a verdict-check job. Supply the original panel job.")
+    marker = export.job_content
+    if marker is None:
+        raise ValueError(f"job {job_id} is missing its job content marker. Re-export the review.")
+    if (
+        not isinstance(marker, dict)
+        or type(marker.get("placement_version")) is not int
+        or marker != job_content_marker(job)
+    ):
+        raise ValueError(f"job {job_id} has a mismatched job content marker. Re-export the review.")
     originals = {
         enrich_tag_id(job["review_set"], tag.key, metadata.get("tag_id_namespace")): tag
         for tag in TypeAdapter(list[SpanAnnotation]).validate_python(metadata["span_annotations"])
@@ -244,7 +255,10 @@ def load_review_snapshots(
     documents: Mapping[str, SpanDocument],
     ontology_sha256: str,
 ) -> dict[str, list[SpanAnnotation]]:
-    """Read native review snapshots keyed by document, including empty snapshots."""
+    """Read snapshots keyed by document, including empty snapshots.
+
+    Capture the original job cache's ``job_content`` in the snapshot at review export.
+    """
     snapshots: dict[str, tuple[Path, _ReviewExport]] = {}
     for path in paths:
         try:
