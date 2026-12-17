@@ -171,3 +171,132 @@ def test_review_source_binds_the_original_job_and_source_completion():
         "document_id": DOC.document_id,
         "reply_completion": completion,
     }
+
+
+def test_three_layer_candidates_match_pinned_review_models(tmp_path):
+    import subprocess
+    import sys
+
+    from folio_eval.enrich_job_export import ENRICH_REVISION
+    from folio_eval.span_schema import LineageStep
+
+    base = "https://example.org/"
+    doc = SpanDocument(document_id="synthetic", document_type="brief", text="Clerk filed it")
+
+    def choice(layer, concept, start, end, source, reason, confidence):
+        return SpanAnnotation(
+            document_id=doc.document_id, layer=layer, concept=concept,
+            start=start, end=end, confidence=confidence,
+            lineage=(LineageStep(stage="panel_tag", source=source, reason=reason),),
+        )
+
+    cls = choice("class", base + "clerk", 0, 5, "left", "A role.", 0.8)
+    left = [
+        cls,
+        choice("property", base + "filed", 6, 11, "left", "The filing act.", 0.9),
+        choice("individual", None, 0, 5, "left", "No verified class.", 0.7),
+    ]
+    right = [
+        cls.model_copy(update={"lineage": (LineageStep(
+            stage="panel_tag", source="right", reason="The title names the clerk's role.",
+        ),)}),
+        choice("property", base + "submitted", 6, 11, "right", "The submission act.", 0.6),
+        choice("individual", base + "clerk", 0, 5, "right", "The identified clerk.", 0.95),
+        choice("individual", None, 12, 14, "right", "An unclassified mention.", 0.5),
+    ]
+
+    def lookup(iri):
+        return replace(
+            card(iri), domain_iris=(base + "agent",), range_iris=(base + "document",),
+            inverse_of_iri=base + "received", inverse_of_label="Received",
+        )
+
+    job = enrich_job(
+        doc, merge_panel({"left": left, "right": right}).tags, lookup,
+        ontology_sha256="a" * 64, is_class=lambda iri: iri == base + "clerk",
+    )["cache"]["job"]
+    result = job["result"]
+    (annotation,) = result["annotations"]
+    assert annotation["review_priority"] == 2
+    assert annotation["concepts"][0]["sources"] == ["left", "right"]
+    assert "A role." in annotation["concepts"][0]["reason"]
+    assert "The title names the clerk's role." in annotation["concepts"][0]["reason"]
+    filed, submitted = result["properties"]
+    assert [prop["review_priority"] for prop in (filed, submitted)] == [0, 0]
+    assert filed["sources"] == ["left"] and filed["reason"] == "The filing act."
+    (alternate,) = filed["alternates"]
+    assert alternate == {
+        "folio_iri": base + "submitted", "folio_label": (base + "submitted").title(),
+        "folio_definition": "A definition.", "folio_examples": [], "folio_alt_labels": [],
+        "domain_iris": [base + "agent"], "range_iris": [base + "document"],
+        "inverse_of_iri": base + "received", "inverse_of_label": "Received",
+        "confidence": 0.6, "source": "right", "match_type": None,
+        "reason": "The submission act.", "sources": ["right"],
+    }
+    no_class, clerk, single = result["individuals"]
+    assert [row["review_priority"] for row in (no_class, clerk, single)] == [0, 0, 1]
+    assert no_class["class_links"] == [] and no_class["review_no_primary_class"] is True
+    assert no_class["sources"] == ["left"] and no_class["reason"] == "No verified class."
+    expected_link = {
+        "annotation_id": annotation["id"], "folio_iri": base + "clerk",
+        "folio_label": (base + "clerk").title(), "branch": "Branch",
+        "relationship": "instance_of", "confidence": 0.95,
+        "reason": "The identified clerk.", "sources": ["right"],
+    }
+    assert no_class["alternates"] == [expected_link]
+    (clerk_link,) = clerk["class_links"]
+    assert clerk_link == {
+        **expected_link,
+        "reason": "The identified clerk. left proposed no class: No verified class.",
+    }
+    assert clerk["sources"] == ["right"]
+    assert clerk["alternates"] == [None]
+    assert single["class_links"] == [] and single["alternates"] == []
+    assert {(step["stage"], step["action"]) for step in annotation["lineage"]} == {
+        ("llm_concept", "identified"), ("reconciliation", "merged"),
+    }
+    assert {step["stage"] for step in result["metadata"]["span_annotations"][0]["lineage"]} == {
+        "panel_tag", "panel_merge",
+    }
+    assert result["metadata"]["enrich_revision"] == "73c9e106bc7b81bd88f73336633a3d45f6e9540d"
+
+    # A standalone folio-resolve checkout still exercises the field contract above.
+    git_dir = Path(subprocess.check_output(
+        ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], text=True,
+    ).strip())
+    enrich = git_dir.parent.with_name("folio-enrich")
+    if enrich.is_dir():
+        for module in ("models/annotation", "services/review_set_validation", "services/web_formats"):
+            source = subprocess.check_output([
+                "git", "-C", str(enrich), "show", f"{ENRICH_REVISION}:backend/app/{module}.py",
+            ])
+            path = tmp_path / "app" / f"{module}.py"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(source)
+        subprocess.run(
+            [sys.executable, "-c", """
+import json
+import sys
+from app.models.annotation import Annotation, Individual, PropertyAnnotation
+from app.services.review_set_validation import validate_seed_fields
+
+job = json.load(sys.stdin)
+validate_seed_fields(job)
+result = job["result"]
+annotation = Annotation.model_validate(result["annotations"][0])
+filed = PropertyAnnotation.model_validate(result["properties"][0])
+assert filed.alternates[0].domain_iris == ["https://example.org/agent"]
+assert filed.alternates[0].sources == ["right"]
+no_class, clerk, single = map(Individual.model_validate, result["individuals"])
+assert no_class.primary_class_link is single.primary_class_link is None
+assert no_class.alternates[0].folio_iri == clerk.primary_class_link.folio_iri
+assert clerk.primary_class_link.reason == "The identified clerk. left proposed no class: No verified class."
+assert clerk.primary_class_link.sources == ["right"]
+assert {(event.stage, event.action) for event in annotation.lineage} == {
+    ("llm_concept", "identified"), ("reconciliation", "merged"),
+}
+assert clerk.primary_class_link.annotation_id == annotation.id
+assert clerk.alternates == [None]
+"""],
+            cwd=tmp_path, input=json.dumps(job), text=True, check=True,
+        )

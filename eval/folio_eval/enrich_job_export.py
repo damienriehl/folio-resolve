@@ -1,4 +1,4 @@
-"""Folio-enrich review job export, pinned to 0b87d1a2af8be0920c85e6d3f5afae53fa4d0dbb."""
+"""Folio-enrich review job export, pinned to 73c9e106bc7b81bd88f73336633a3d45f6e9540d."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from functools import cache
 from itertools import accumulate
 from pathlib import Path
+from statistics import mean
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
@@ -18,12 +19,17 @@ from .concept_card import ConceptCard
 from .harness_version import HARNESS_VERSION
 from .panel_merge import PRIORITY
 from .panel_tag import PLACEMENT_VERSION
-from .span_schema import SpanAnnotation, SpanDocument, SpanKey
+from .span_schema import RejectedCandidate, SpanAnnotation, SpanDocument, SpanKey
 
-ENRICH_REVISION = "0b87d1a2af8be0920c85e6d3f5afae53fa4d0dbb"
+ENRICH_REVISION = "73c9e106bc7b81bd88f73336633a3d45f6e9540d"
 REVIEW_SOURCE_KEY = "review_source"
 # Stable fixture timestamps let resumed runs reproduce their job bytes exactly.
 EXPORT_TIMESTAMP = "2026-12-17T00:00:00Z"
+_LINEAGE_LABELS = {
+    "panel_tag": ("llm_concept", "identified"),
+    "panel_merge": ("reconciliation", "merged"),
+    "verdict_check": ("branch_judge", "identified"),
+}
 
 
 def _id(key: object) -> str:
@@ -59,6 +65,11 @@ def _review_source_fields(metadata: Mapping[str, Any]) -> dict[str, object]:
         "placement_version": metadata["placement_version"],
         "document_id": metadata["document_id"],
         "reply_completion": metadata.get("reply_completion", {}),
+        **{
+            key: metadata[key]
+            for key in ("prompt_template", "prompt_template_sha256", "policy_sha256", "policy_status")
+            if key in metadata
+        },
     }
 
 
@@ -125,6 +136,27 @@ def _card_fields(card: ConceptCard) -> dict[str, object]:
     }
 
 
+def _property_fields(card: ConceptCard) -> dict[str, object]:
+    return {
+        **_card_fields(card),
+        "domain_iris": list(card.domain_iris),
+        "range_iris": list(card.range_iris),
+        "inverse_of_iri": card.inverse_of_iri,
+        "inverse_of_label": card.inverse_of_label,
+        "match_type": None,
+    }
+
+
+def _provenance(confidence: float, sources: Iterable[str], reason: str | None) -> dict[str, Any]:
+    names = list(sources)
+    return {
+        "confidence": confidence,
+        "sources": names,
+        "reason": reason,
+        "source": "+".join(names) or "panel",
+    }
+
+
 def enrich_job(
     document: SpanDocument,
     tags: Iterable[SpanAnnotation],
@@ -144,23 +176,42 @@ def enrich_job(
     annotations: list[dict[str, object]] = []
     properties: list[dict[str, object]] = []
     individuals: list[dict[str, object]] = []
+    producer_lineage = {}
     ordered = sorted(tags, key=lambda tag: tag.key)
     cards = cache(lookup)
     offsets = utf16_offsets(document.text)
     classes: dict[str, list[SpanAnnotation]] = {}
     annotation_ids: dict[SpanKey, str] = {}
     for tag in ordered:
-        if tag.layer == "class":
+        if tag.layer == "class" and tag.concept is not None:
             classes.setdefault(tag.concept, []).append(tag)
             annotation_ids[tag.key] = enrich_tag_id(review_set, tag.key)
 
+    def class_link(tag: SpanAnnotation, iri: str | None, provenance: dict[str, Any]) -> dict[str, object] | None:
+        if iri is None:
+            return None
+        if not is_class(iri):
+            raise ValueError(f"unresolved individual class: {iri}")
+        card = cards(iri)
+        closest = min(
+            (cls for cls in classes.get(iri, ()) if cls.start <= tag.start and cls.end >= tag.end),
+            key=lambda cls: (cls.end - cls.start, cls.start),
+            default=None,
+        )
+        return {
+            "annotation_id": annotation_ids[closest.key] if closest else None,
+            "folio_iri": card.iri,
+            "folio_label": card.preferred_label,
+            "branch": card.parent_path[0] if card.parent_path else "",
+            "relationship": "instance_of",
+            **{name: provenance[name] for name in ("confidence", "reason", "sources")},
+        }
+
     for tag in ordered:
         text = tag.quoted_text(document)
-        card = cards(tag.concept)
-        source = "+".join(tag.sources) or "panel"
-        priority = PRIORITY.get(tag.review_priority, 1) if tag.review_priority else 1
+        priority = PRIORITY[tag.review_priority or "single_source"]
         reason = (review_reasons or {}).get(tag.key)
-        lineage = [
+        producer_steps = [
             {
                 "stage": step.stage,
                 "action": "tagged",
@@ -171,7 +222,7 @@ def enrich_job(
             for step in tag.lineage
         ]
         if reason:
-            lineage.append(
+            producer_steps.append(
                 {
                     "stage": "verdict_check",
                     "action": "questioned",
@@ -180,95 +231,103 @@ def enrich_job(
                     "confidence": None,
                 }
             )
+        if producer_steps:
+            producer_lineage[enrich_tag_id(review_set, tag.key)] = producer_steps
+        lineage = []
+        for step in producer_steps:
+            stage, action = _LINEAGE_LABELS.get(str(step["stage"]), ("llm_concept", "identified"))
+            lineage.append({**step, "stage": stage, "action": action})
         row: dict[str, object] = {
             "id": enrich_tag_id(review_set, tag.key),
             "span": {"start": offsets[tag.start], "end": offsets[tag.end], "text": text},
             "lineage": lineage,
             "review_priority": priority,
         }
-        alternatives: dict[str, list[tuple[str, tuple[str, ...]]]] = {}
+        alternatives: dict[str | None, list[RejectedCandidate]] = {}
         for rejected in tag.rejected_candidates:
             if rejected.concept != tag.concept:
-                alternatives.setdefault(rejected.concept, []).append(
-                    (rejected.reason, rejected.sources)
-                )
+                alternatives.setdefault(rejected.concept, []).append(rejected)
 
+        primary_reasons = [step.reason for step in tag.lineage if step.stage == "panel_tag" and step.reason]
         if reason:
-            row["review_reason"] = reason
-            if alternatives:
-                # Preserve near-miss text in views that show it with the first backup.
-                next(iter(alternatives.values())).insert(0, (reason, ()))
-        backups = [
-            {
-                **_card_fields(cards(iri)),
-                "concept_text": text,
-                "confidence": tag.confidence,
-                "source": "panel",
-                "state": "backup",
-                "reason": " / ".join(dict.fromkeys(line for line, _ in summary)),
-                "sources": sorted({name for _, names in summary for name in names}),
-            }
-            for iri, summary in alternatives.items()
-        ]
+            primary_reasons.append(reason)
+        backups = {}
+        for index, (iri, candidates) in enumerate(alternatives.items()):
+            reasons = [candidate.reason for candidate in candidates]
+            if index == 0 and reason:
+                reasons.insert(0, reason)
+            confidences = [candidate.confidence for candidate in candidates if candidate.confidence is not None]
+            backups[iri] = _provenance(
+                mean(confidences) if confidences else tag.confidence,
+                sorted({name for candidate in candidates for name in candidate.sources}),
+                " / ".join(dict.fromkeys(reasons)),
+            )
+
+        primary_reason = " / ".join(dict.fromkeys(primary_reasons))
+        if tag.layer == "individual" and None in backups:
+            # The app swaps a literal null for “No class”. Its nearest rendered
+            # evidence field is the primary link's reason in the review queue.
+            other_reasons: list[str] = []
+            opposing_choices: list[str] = []
+            for candidate in alternatives[None]:
+                opponents = sorted(set(candidate.sources) - set(tag.sources))
+                if opponents:
+                    opposing_choices.extend(f"{source} proposed no class: {candidate.reason}" for source in opponents)
+                else:
+                    other_reasons.append(f"No class alternative: {candidate.reason}")
+            primary_reason = " ".join(
+                sentence if sentence.endswith((".", "?", "!")) else f"{sentence}."
+                for sentence in dict.fromkeys((primary_reason, *other_reasons, *opposing_choices))
+                if sentence
+            )
+        primary = _provenance(tag.confidence, tag.sources, primary_reason or None)
+
+        if tag.layer == "individual":
+            link = class_link(tag, tag.concept, primary)
+            individuals.append({
+                **row,
+                **primary,
+                "name": text,
+                "mention_text": text,
+                "class_links": [link] if link is not None else [],
+                "review_no_primary_class": link is None,
+                "alternates": [class_link(tag, iri, provenance) for iri, provenance in backups.items()],
+            })
+            continue
+
+        if tag.concept is None:
+            raise ValueError(f"{tag.layer} tag requires a concept IRI")
+        card = cards(tag.concept)
         if tag.layer == "class":
-            primary = {
-                **_card_fields(card),
-                "concept_text": text,
-                "confidence": tag.confidence,
-                "source": source,
+            annotations.append({
+                **row,
                 "state": "confirmed",
-                "sources": list(tag.sources),
-                "branches": list(card.parent_path[:1]),
-                "hierarchy_path": list(card.parent_path),
-            }
-            annotations.append(
-                {
-                    **row,
-                    "state": "confirmed",
-                    "concepts": [primary, *backups],
-                }
-            )
-        elif tag.layer == "property":
-            properties.append(
-                {
-                    **row,
-                    **_card_fields(card),
-                    "property_text": text,
-                    "confidence": tag.confidence,
-                    "source": source,
-                    "alternates": backups,
-                }
-            )
+                "concepts": [
+                    {
+                        **_card_fields(card),
+                        **primary,
+                        "concept_text": text,
+                        "state": "confirmed",
+                        "branches": list(card.parent_path[:1]),
+                        "hierarchy_path": list(card.parent_path),
+                    },
+                    *(
+                        {**_card_fields(cards(iri)), **provenance, "concept_text": text, "state": "backup"}
+                        for iri, provenance in backups.items() if iri is not None
+                    ),
+                ],
+            })
         else:
-            if not is_class(tag.concept):
-                raise ValueError(f"unresolved individual class: {tag.concept}")
-            containing = [
-                cls
-                for cls in classes.get(tag.concept, ())
-                if cls.start <= tag.start and cls.end >= tag.end
-            ]
-            closest = min(
-                containing, key=lambda cls: (cls.end - cls.start, cls.start), default=None
-            )
-            link = {
-                "annotation_id": annotation_ids[closest.key] if closest else None,
-                "folio_iri": card.iri,
-                "folio_label": card.preferred_label,
-                "branch": card.parent_path[0] if card.parent_path else "",
-                "relationship": "instance_of",
-                "confidence": tag.confidence,
-            }
-            individuals.append(
-                {
-                    **row,
-                    "name": text,
-                    "mention_text": text,
-                    "class_links": [link],
-                    "confidence": tag.confidence,
-                    "source": source,
-                    "alternates": backups,
-                }
-            )
+            properties.append({
+                **row,
+                **_property_fields(card),
+                **primary,
+                "property_text": text,
+                "alternates": [
+                    {**_property_fields(cards(iri)), **provenance}
+                    for iri, provenance in backups.items() if iri is not None
+                ],
+            })
 
     job: dict[str, Any] = {
         "status": "completed",
@@ -313,9 +372,11 @@ def enrich_job(
     }
     for row in (*annotations, *properties, *individuals):
         row["id"] = ids[str(row["id"])]
+    if producer_lineage:
+        metadata["producer_lineage"] = {ids[tag_id]: steps for tag_id, steps in producer_lineage.items()}
     for individual in job["result"]["individuals"]:
-        for link in individual["class_links"]:
-            if link["annotation_id"] is not None:
+        for link in (*individual["class_links"], *individual["alternates"]):
+            if link is not None and link["annotation_id"] is not None:
                 link["annotation_id"] = ids[link["annotation_id"]]
     metadata["tag_id_namespace"] = namespace
     marker = job_content_marker(job)

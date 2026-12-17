@@ -60,6 +60,12 @@ def test_review_plan_ranks_by_density_and_caps_final_document(panel_output, monk
     assert row["word_count"] == 20
     assert row["tags_per_100_words"] == {"class": 20, "property": 10, "individual": 10}
     assert row["tag_counts"] == {"agreed": 2, "single_source": 2, "disagreement": 4}
+    assert row["tag_counts_by_layer"] == {
+        "class": {"agreed": 2, "single_source": 0, "disagreement": 2},
+        "property": {"agreed": 0, "single_source": 2, "disagreement": 0},
+        "individual": {"agreed": 0, "single_source": 0, "disagreement": 2},
+    }
+    assert "| a-tied | property | 0 | 2 | 0 |" in captured.err
     assert row["disagreement_share"] == 0.5
     assert documents["empty"]["disagreement_share"] == 0
     assert documents["empty"]["tags_per_100_words"] == {"class": 0, "property": 0, "individual": 0}

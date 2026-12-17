@@ -40,10 +40,10 @@ def test_agreements_single_sources_and_mutual_backups():
     assert rows["force"].confidence == pytest.approx(0.86)
     assert rows["one"].confidence == 0.91
     assert rows["one"].rejected_candidates == (
-        RejectedCandidate(concept="two", reason="right chose two", sources=("right",)),
+        RejectedCandidate(concept="two", reason="right chose two", sources=("right",), confidence=0.91),
     )
     assert rows["two"].rejected_candidates == (
-        RejectedCandidate(concept="one", reason="left chose one", sources=("left",)),
+        RejectedCandidate(concept="one", reason="left chose one", sources=("left",), confidence=0.91),
     )
 
 

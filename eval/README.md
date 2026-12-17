@@ -48,26 +48,43 @@ Regenerating the audit packet: always pass `--clusters eval/data/reports/cluster
   A reply that reports an error fails even when it contains tags. Its tags stay in
   the checkpoint for diagnosis. Successful replies contribute tags to the merge
   and review jobs. Agreement requires two successful replies.
+  New panel jobs record `prompt_template_sha256` and include the declared
+  version as `prompt_template` when present. The digest covers the UTF-8
+  template text before substituting policy, lookup instructions, or document
+  text. A first line such as `<!-- prompt_template: v2 -->` declares the
+  version and is kept out of the digest and the model prompt. Custom templates
+  without a declaration still get a digest. The offsets-based
+  `prompt_template_v1.md` is retained for history and refused for collection.
   The normalized source digest pinned beside `HARNESS_VERSION` covers the job
-  producers, lookup program, and default prompt. Changes require a version bump
-  and an appended digest entry. The job body digest is computed from `cache.job`
+  producers, lookup program and its locked dependency versions, the supported
+  prompts and the retired v1 prompt, the policy file, and the minimum evidence
+  version. Changes require a
+  version bump and an appended digest entry. The job body digest is computed from `cache.job`
   with `id` and the marker's `sha256`
   omitted, using UTF-8 and Python's `json.dumps(body, sort_keys=True)`. The
-  exporter pin `0b87d1a2af8be0920c85e6d3f5afae53fa4d0dbb` declares `Job.result`
+  exporter pin `73c9e106bc7b81bd88f73336633a3d45f6e9540d` declares `Job.result`
   as `JobResult` and `JobResult.metadata` as a plain dict in
   `backend/app/models/job.py`. The marker round-trips through those fields
   without a schema change.
 - **Panel checkpoints.** Offline rebuilding with `--relocate` can produce
   gold-eligible jobs from checkpoints whose required replies all carry valid
-  collection evidence from `MIN_COLLECTION_EVIDENCE_VERSION` (2) or later.
-  Each saved reply records the collecting harness version and provider completion
-  evidence. The event-stream adapter records the completed turn's stream-local
-  number and a digest of that turn's answer. The single-object adapter records
-  the explicit `is_error: false` result flag. Older checkpoints require
+  collection evidence from `MIN_COLLECTION_EVIDENCE_VERSION` (3) or later.
+  Each runner declares a `collection_kind`. The Codex runner uses `event_stream`
+  and records the completed turn's stream-local number, rejecting overlapping
+  starts. The Claude runner uses `single_object` and requires a result envelope
+  with `subtype: success` and `is_error: false`. Both adapters bind the answer
+  digest to the declared kind. Missing or mismatched kinds cannot verify a saved
+  reply. Older checkpoints require
   re-collection in a normal panel run. Offline rebuilding reports saved replies
   without valid evidence as `unverified` with `reply_completion` set to `null`
   for those sources. The resulting jobs are for diagnosis. Deliberate manual
   recomputation of digests and IDs is outside the harness's detection scope.
+- **Tagging policy.** Pass `--prompt eval/spanbench/h0/prompt_template_v3.md` to
+  use the six rules in `eval/spanbench/policy_v1.json`. The shipped rules have
+  proposed status. V3 requires all rules to be approved or an explicit
+  `--allow-proposed-policy` override. The SHA-256 of the policy file is bound
+  to the checkpoint and recorded as `policy_sha256` in the job marker and
+  panel report. V2 remains the default.
 - **Folio-enrich.** On import, retain `job.result.metadata.review_source`
   unchanged through every job write, including review edits and serialization.
   Return that same object as the top-level `job_content` key of every native
@@ -83,18 +100,24 @@ Regenerating the audit packet: always pass `--clusters eval/data/reports/cluster
   spans. If the export includes `job_content`, it must match the saved marker
   exactly. When an older app build omits the key, the importer uses the saved
   marker and performs the same job and row checks. A present null or
-  mismatched marker is refused. The importer, scorer, and verdict-check
-  require the job's saved `review_source.harness_version` to equal
-  `HARNESS_VERSION` exactly and `reply_completion` to record `true` for both
-  configured sources. Rebuild older jobs from verified saved replies with
+  mismatched marker is refused. The importer, scorer, and verdict-check accept
+  only `review_source.harness_version` 3, 4, or 5, bounded by
+  `MIN_REVIEW_JOB_VERSION` and `MAX_REVIEW_JOB_VERSION`. Those versions use
+  the verified reply-completion contract. All require `reply_completion` to
+  record `true` for both configured sources. Rebuild older jobs from verified saved replies with
   `--relocate`, or run the panel normally to collect any missing evidence.
   Then re-review and export against the current job. For incomplete replies,
   the error identifies the document and affected sources. An empty snapshot
   from a successful panel job counts as coverage.
 - **Original candidates.** Every row in the selected layers must be present and provide
   `original_record.primary` and `original_record.backups` so the importer can
-  match the original candidates. The newer folio-enrich export route supplies
-  both fields for all three layers. With an older export missing either field
+  match the original candidates. The current folio-enrich export route supplies
+  both fields for all three layers, which the importer selects by default.
+  An individual can have a null original class or a null alternate class.
+  In the seed job the former appears as empty `class_links` with
+  `review_no_primary_class: true` and the latter as a null entry in `alternates`.
+  The native snapshot uses null in `original_record.primary` or
+  `original_record.backups`, respectively. With an older export missing either field
   on property or individual rows, pass `--layers class` to scoring or
   verdict-check to import just the class layer. A class-only snapshot of a
   multi-layer job works with `--layers class`. Any rows supplied from other
@@ -109,13 +132,33 @@ Regenerating the audit packet: always pass `--clusters eval/data/reports/cluster
   unresolved tag counts. This keeps their predictions out of score
   denominators. Confirmed and swapped tags supply `human_reviewed` gold, and
   untouched agreed tags supply `panel_agreed` gold. A rejection resolves the
-  tag and contributes no positive gold. Strict and lenient scores use both
+  tag and contributes no positive gold. A confirmed or swapped individual
+  without a class can match another unclassified individual in span scoring
+  and contributes no IRI to passage scoring. Strict and lenient scores use both
   sources together and report each source separately against the same
   prediction cohort. `--require-human-reviewed` excludes `panel_agreed` gold.
-  `review_coverage` reports documents scored, excluded for missing snapshots
-  when `--allow-unreviewed` is used, and excluded for unresolved tags. An
-  explicitly supplied passage benchmark uses the same document cohort and
+  An explicitly supplied passage benchmark uses the same document cohort and
   retains its own gold.
+- **Policy groups.** Review scoring and verdict-check group supplied exports
+  by template SHA-256, policy SHA-256, and policy status. The declared template
+  version is displayed for reference. Each job that lacks a template digest
+  gets its own unknown-template group. Mixed groups require `--by-policy`,
+  which reports them separately. Proposed groups are labeled
+  `preview — not gold`, including their score tables when they have fully resolved
+  documents. A harness v3 marker with a policy digest and no recorded status
+  is treated as proposed. `--require-settled-policy` refuses any supplied
+  proposed group before excluding unresolved documents or documents without
+  reviews. The scorer lists every supplied group under `policy_groups` with
+  counts for scored, unresolved, and incomplete documents. Resolved preview
+  documents are counted separately. With `--allow-unreviewed`, documents
+  missing a snapshot count as incomplete overall and toward a supplied group
+  when a current panel job verifies their group. Groups without qualifying
+  documents omit score tables.
+- **Review planning.** `panel-report.json` and `run_review_plan.py` report
+  `tag_counts_by_layer` with agreed, single-source, and disagreement counts.
+  These count merged tags. Two competing choices on the same span can each
+  require a review decision. The panel report's aggregate counts cover
+  complete reply pairs, and document counts also describe partial jobs.
 
 ## Content-free campaign readiness
 

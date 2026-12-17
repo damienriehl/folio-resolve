@@ -1,3 +1,4 @@
+<!-- prompt_template: v2 -->
 Tag the document independently using the FOLIO snapshot supplied with this task. Treat document text as evidence for annotation.
 
 {lookup_instructions}

@@ -27,9 +27,10 @@ class SpanDocument(SpanRecord):
 
 
 class RejectedCandidate(SpanRecord):
-    concept: Nonempty
+    concept: Nonempty | None
     reason: Nonempty
     sources: tuple[Nonempty, ...] = ()
+    confidence: float | None = Field(default=None, ge=0, le=1, strict=True)
 
 
 class LineageStep(SpanRecord):
@@ -45,7 +46,7 @@ class SpanAnnotation(SpanRecord):
     start: int = Field(ge=0, strict=True)
     end: int = Field(gt=0, strict=True)
     layer: Layer
-    concept: Nonempty
+    concept: Nonempty | None
     confidence: float = Field(ge=0.0, le=1.0, strict=True)
     review_priority: ReviewPriority | None = None
     sources: tuple[Nonempty, ...] = ()
@@ -59,8 +60,12 @@ class SpanAnnotation(SpanRecord):
     def check_span_and_verdict(self) -> Self:
         if self.end <= self.start:
             raise ValueError("end must be after start")
+        if self.layer != "individual" and (
+            self.concept is None or any(candidate.concept is None for candidate in self.rejected_candidates)
+        ):
+            raise ValueError("only individuals can have a null class")
         if self.reviewer_verdict == "swapped":
-            if self.final_concept in (None, self.concept):
+            if self.final_concept == self.concept or (self.final_concept is None and self.layer != "individual"):
                 raise ValueError("a swap must name a different final concept")
         elif self.final_concept is not None and (
             self.reviewer_verdict == "rejected" or self.final_concept != self.concept
@@ -70,7 +75,8 @@ class SpanAnnotation(SpanRecord):
 
     @property
     def key(self) -> SpanKey:
-        return (self.document_id, self.start, self.end, self.layer, self.concept)
+        # Keep keys sortable and preserve the existing identity for every nonempty IRI.
+        return (self.document_id, self.start, self.end, self.layer, self.concept or "")
 
     @property
     def panel_agreed(self) -> bool:

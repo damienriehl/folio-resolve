@@ -11,7 +11,11 @@ from folio_eval.resolve_labels import folio_cache_file
 from folio_eval.span_ontology import has_definition, immediate_neighbors, load_snapshot
 from folio_eval.span_schema import LAYERS, SpanAnnotation, SpanDocument
 from folio_eval.span_score import score_passage_report, score_spans
-from folio_eval.verdict_check import load_review_snapshots
+from folio_eval.verdict_check import (
+    group_review_snapshots,
+    load_review_snapshots,
+    unreviewed_policies,
+)
 from pydantic import TypeAdapter
 
 
@@ -46,12 +50,16 @@ def main() -> None:
     parser.add_argument(
         "--passage-gold", type=Path, help="JSON object of document IDs to concept sets"
     )
+    parser.add_argument("--by-policy", action="store_true", help="Report each review policy separately")
+    parser.add_argument("--require-settled-policy", action="store_true", help="Refuse proposed policies")
     parser.add_argument("--ontology", type=Path, default=folio_cache_file())
     args = parser.parse_args()
     if args.gold_mode == "manual" and not (args.gold or args.passage_gold):
         parser.error("supply --gold or --passage-gold")
     if args.require_human_reviewed and args.gold_mode != "review":
         parser.error("--require-human-reviewed requires --gold-mode review")
+    if (args.by_policy or args.require_settled_policy) and args.gold_mode != "review":
+        parser.error("--by-policy and --require-settled-policy require --gold-mode review")
     annotations = TypeAdapter(list[SpanAnnotation])
     predicted = annotations.validate_json(args.predictions.read_bytes())
     graph, digest = load_snapshot(args.ontology)
@@ -63,45 +71,51 @@ def main() -> None:
     for tag in predicted:
         tag.quoted_text(by_id[tag.document_id])
     predicted = [tag for tag in predicted if tag.layer in args.layers]
-    unreviewed: set[str] = set()
-    unresolved: dict[str, int] = {}
-    gold_by_source: dict[str, list[SpanAnnotation]] = {}
-    if args.gold or args.gold_mode == "review":
-        span_gold: list[SpanAnnotation] = []
-        if args.gold_mode == "review":
-            try:
-                snapshots = load_review_snapshots(
-                    args.gold or [], args.panel_jobs, by_id, digest, layers=args.layers,
-                )
-            except ValueError as exc:
-                parser.error(str(exc))
-            unreviewed = by_id.keys() - snapshots.keys()
-            if unreviewed and not args.allow_unreviewed:
-                parser.error(f"missing review snapshot for {', '.join(sorted(unreviewed))}")
-            gold_by_source = {"human_reviewed": [], "panel_agreed": []}
-            for document_id, snapshot in snapshots.items():
-                if snapshot.unresolved_count:
-                    unresolved[document_id] = snapshot.unresolved_count
-                    continue
-                for tag in snapshot.annotations:
-                    if tag.reviewer_verdict in {"confirmed", "swapped"}:
-                        gold_by_source["human_reviewed"].append(tag)
-                    elif tag.reviewer_verdict == "unreviewed" and not args.require_human_reviewed:
-                        gold_by_source["panel_agreed"].append(tag)
-            scored = snapshots.keys() - unresolved.keys()
-            documents = [doc for doc in documents if doc.document_id in scored]
-            predicted = [tag for tag in predicted if tag.document_id in scored]
-            span_gold = [tag for tags in gold_by_source.values() for tag in tags]
-            result.update(
-                unreviewed_documents=sorted(unreviewed),
-                unresolved_documents=unresolved,
-                review_coverage={
-                    "scored": len(scored),
-                    "excluded_incomplete": len(unreviewed),
-                    "excluded_unresolved": len(unresolved),
-                },
-            )
-        else:
+    passage_gold = (
+        TypeAdapter(dict[str, set[str]]).validate_json(args.passage_gold.read_bytes())
+        if args.passage_gold else None
+    )
+    if passage_gold is not None and passage_gold.keys() - by_id.keys():
+        parser.error("unknown document IDs in passage gold")
+    neighbors = cache(partial(immediate_neighbors, graph))
+    defined = cache(partial(has_definition, graph))
+
+    def tables(
+        score_documents: list[SpanDocument],
+        predictions: list[SpanAnnotation],
+        span_gold: list[SpanAnnotation] | None,
+        *,
+        sources: dict[str, list[SpanAnnotation]] | None = None,
+        label: str | None = None,
+    ) -> dict[str, object]:
+        report: dict[str, object] = {}
+        table_label = {"label": label} if label is not None else {}
+        if span_gold is not None:
+            score = partial(score_spans, documents=score_documents, neighbors=neighbors, has_definition=defined)
+            combined = score(predictions, span_gold)
+            strict = {**table_label, **combined.strict.to_json()}
+            lenient = {**table_label, **combined.lenient.to_json()}
+            if sources is not None:
+                source_scores = {source: score(predictions, tags) for source, tags in sources.items()}
+                strict["by_gold_source"] = {
+                    source: {**table_label, **scores.strict.to_json()} for source, scores in source_scores.items()
+                }
+                lenient["by_gold_source"] = {
+                    source: {**table_label, **scores.lenient.to_json()} for source, scores in source_scores.items()
+                }
+            report.update(strict=strict, lenient=lenient)
+        if passage_gold is not None:
+            passage = {
+                doc.document_id: passage_gold[doc.document_id]
+                for doc in score_documents if doc.document_id in passage_gold
+            }
+            report["passage_strict"] = {**table_label, **score_passage_report(predictions, passage, defined)}
+        return report
+
+    if args.gold_mode == "manual":
+        span_gold: list[SpanAnnotation] | None = None
+        if args.gold:
+            span_gold = []
             for path in args.gold:
                 try:
                     span_gold.extend(
@@ -110,35 +124,86 @@ def main() -> None:
                     )
                 except (KeyError, OSError, TypeError, ValueError) as exc:
                     parser.error(f"{path} failed gold validation ({exc})")
-        score = partial(
-            score_spans,
-            documents=documents,
-            neighbors=cache(partial(immediate_neighbors, graph)),
-            has_definition=cache(partial(has_definition, graph)),
-        )
-        combined = score(predicted, span_gold)
-        strict, lenient = combined.strict.to_json(), combined.lenient.to_json()
-        if gold_by_source:
-            sources = {source: score(predicted, tags) for source, tags in gold_by_source.items()}
-            strict["by_gold_source"] = {
-                source: report.strict.to_json() for source, report in sources.items()
+        result.update(tables(documents, predicted, span_gold))
+    else:
+        try:
+            snapshots = load_review_snapshots(
+                args.gold or [], args.panel_jobs, by_id, digest, layers=args.layers,
+            )
+            groups = group_review_snapshots(
+                snapshots, by_policy=args.by_policy, require_settled_policy=args.require_settled_policy,
+            )
+            unreviewed = by_id.keys() - snapshots.keys()
+            if unreviewed and not args.allow_unreviewed:
+                parser.error(f"missing review snapshot for {', '.join(sorted(unreviewed))}")
+            unresolved = {
+                document_id: snapshot.unresolved_count for document_id, snapshot in snapshots.items()
+                if snapshot.unresolved_count
             }
-            lenient["by_gold_source"] = {
-                source: report.lenient.to_json() for source, report in sources.items()
-            }
-        result.update(strict=strict, lenient=lenient)
-    if args.passage_gold:
-        gold = TypeAdapter(dict[str, set[str]]).validate_json(args.passage_gold.read_bytes())
-        if gold.keys() - by_id.keys():
-            parser.error("unknown document IDs in passage gold")
-        gold = {
-            document_id: concepts for document_id, concepts in gold.items()
-            if document_id not in unreviewed and document_id not in unresolved
-        }
-        result["passage_strict"] = score_passage_report(
-            predicted, gold, partial(has_definition, graph)
+        except ValueError as exc:
+            parser.error(str(exc))
+        incomplete_by_policy = (
+            unreviewed_policies(args.panel_jobs, {doc: by_id[doc] for doc in unreviewed}, digest)
+            if groups else {}
         )
-    print(json.dumps(result, indent=2, sort_keys=True))
+        separate_tables = args.by_policy or any(policy.preview for policy in groups)
+        scored = preview_count = 0
+        reports = []
+        for policy, group in groups.items():
+            resolved = {
+                doc for doc, snapshot in group.items()
+                if snapshot.gold_eligible(policy) or (policy.preview and not snapshot.unresolved_count)
+            }
+            if policy.preview:
+                preview_count += len(resolved)
+            else:
+                scored += len(resolved)
+            header = policy.header()
+            report: dict[str, object] = {
+                "policy": header,
+                "documents": sorted(group),
+                "review_coverage": {
+                    "scored": 0 if policy.preview else len(resolved),
+                    **({"preview": len(resolved)} if policy.preview and resolved else {}),
+                    "excluded_incomplete": incomplete_by_policy.get(policy, 0),
+                    "excluded_unresolved": len(group) - len(resolved),
+                },
+            }
+            reports.append(report)
+            if not args.by_policy:
+                result["policy"] = header
+            if not resolved:
+                continue
+            sources: dict[str, list[SpanAnnotation]] = {"human_reviewed": [], "panel_agreed": []}
+            for doc in sorted(resolved):
+                for tag in group[doc].annotations:
+                    if tag.reviewer_verdict in {"confirmed", "swapped"}:
+                        sources["human_reviewed"].append(tag)
+                    elif tag.reviewer_verdict == "unreviewed" and not args.require_human_reviewed:
+                        sources["panel_agreed"].append(tag)
+            scores = tables(
+                [doc for doc in documents if doc.document_id in resolved],
+                [tag for tag in predicted if tag.document_id in resolved],
+                [tag for tags in sources.values() for tag in tags],
+                sources=sources,
+                label=policy.label if policy.preview else None,
+            )
+            if separate_tables:
+                report.update(scores)
+            else:
+                result.update(documents=sorted(resolved), **scores)
+        result.update(
+            policy_groups=reports,
+            unreviewed_documents=sorted(unreviewed),
+            unresolved_documents=unresolved,
+            review_coverage={
+                "scored": scored,
+                **({"preview": preview_count} if preview_count else {}),
+                "excluded_incomplete": len(unreviewed),
+                "excluded_unresolved": len(unresolved),
+            },
+        )
+    print(json.dumps(result, indent=2, ensure_ascii=False))
 
 
 if __name__ == "__main__":

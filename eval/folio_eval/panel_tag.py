@@ -19,7 +19,7 @@ from functools import cached_property, partial
 from itertools import islice, product
 from pathlib import Path
 from textwrap import shorten
-from typing import TYPE_CHECKING, Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, ClassVar, Literal
 
 from pydantic import Field, ValidationError, field_validator
 
@@ -167,7 +167,7 @@ def _candidate_table(candidates: Sequence[InlineCandidate]) -> str:
 
 
 class _Rejected(SpanRecord):
-    concept: Nonempty
+    concept: Nonempty | None
     reason: Nonempty
 
 
@@ -176,7 +176,7 @@ class _ProposedTag(SpanRecord):
     before: str
     after: str
     layer: Layer
-    concept: Nonempty
+    concept: Nonempty | None
     confidence: Annotated[float, Field(ge=0, le=1, strict=True)]
     reason: Nonempty | None = None
     rejected_candidates: tuple[_Rejected, ...]
@@ -268,18 +268,33 @@ class CompletedTurn(SpanRecord):
 class NonErrorResult(SpanRecord):
     kind: Literal["single_object"] = "single_object"
     is_error: bool
+    answer_sha256: str
+
+
+CollectionKind = Literal["event_stream", "single_object"]
+
+
+def runner_collection_kinds(runners: Mapping[str, Runner]) -> dict[str, CollectionKind]:
+    kinds: dict[str, CollectionKind] = {}
+    for source, runner in runners.items():
+        kind = getattr(runner, "collection_kind", None)
+        if kind not in ("event_stream", "single_object"):
+            raise ValueError(f"runner {source} must declare a valid collection_kind")
+        kinds[source] = kind
+    return kinds
 
 
 class CollectionEvidence(SpanRecord):
     harness_version: int
     completion: Annotated[CompletedTurn | NonErrorResult, Field(discriminator="kind")]
 
-    def verifies(self, answer: str) -> bool:
-        if self.harness_version < MIN_COLLECTION_EVIDENCE_VERSION:
-            return False
-        if isinstance(self.completion, CompletedTurn):
-            return self.completion.answer_sha256 == _answer_digest(answer)
-        return self.completion.is_error is False
+    def verifies(self, answer: str, expected_kind: CollectionKind) -> bool:
+        return (
+            MIN_COLLECTION_EVIDENCE_VERSION <= self.harness_version <= HARNESS_VERSION
+            and self.completion.kind == expected_kind
+            and self.completion.answer_sha256 == _answer_digest(answer)
+            and (isinstance(self.completion, CompletedTurn) or self.completion.is_error is False)
+        )
 
 
 def _answer_digest(answer: str) -> str:
@@ -317,17 +332,15 @@ class PanelReply(SpanRecord):
         except ValidationError:
             return None
 
-    @property
-    def has_collection_evidence(self) -> bool:
+    def verifies_collection(self, expected_kind: CollectionKind) -> bool:
         return (
             self.raw_reply is not None
             and self.collection is not None
-            and self.collection.verifies(self.raw_reply)
+            and self.collection.verifies(self.raw_reply, expected_kind)
         )
 
-    @property
-    def completion(self) -> bool | None:
-        if self.has_collection_evidence:
+    def completion(self, expected_kind: CollectionKind) -> bool | None:
+        if self.error != "unverified" and self.verifies_collection(expected_kind):
             return self.succeeded
         return False if self.error == "runner_failed" else None
 
@@ -377,6 +390,10 @@ def parse_panel_reply(
     location_failures = dict.fromkeys(("unlocatable", "ambiguous", "boundary"), 0)
     outside_narrative = unknown = unknown_candidates = 0
     outside_candidates = outside_rejected = 0
+
+    def known(concept: str | None, layer: Layer) -> bool:
+        return layer == "individual" if concept is None else concept_exists(concept, layer)
+
     for proposed in parsed.tags:
         location = locator.locate(proposed)
         if isinstance(location, str):
@@ -390,17 +407,17 @@ def parse_panel_reply(
         ):
             outside_narrative += 1
             continue
-        if not concept_exists(proposed.concept, proposed.layer):
+        if not known(proposed.concept, proposed.layer):
             unknown += 1
             continue
-        if candidate_iris is not None and proposed.concept not in candidate_iris:
+        if candidate_iris is not None and proposed.concept is not None and proposed.concept not in candidate_iris:
             outside_candidates += 1
             continue
         rejected = []
         for candidate in proposed.rejected_candidates:
-            if not concept_exists(candidate.concept, proposed.layer):
+            if not known(candidate.concept, proposed.layer):
                 unknown_candidates += 1
-            elif candidate_iris is not None and candidate.concept not in candidate_iris:
+            elif candidate_iris is not None and candidate.concept is not None and candidate.concept not in candidate_iris:
                 outside_rejected += 1
             else:
                 rejected.append(
@@ -467,7 +484,11 @@ def collect_panel(
     candidate_lookup: Callable[[str], Sequence[InlineCandidate]] | None = None,
     legacy_candidate_lookups: Sequence[Callable[[str], Sequence[InlineCandidate]]] = (),
     relocate: bool = False,
+    policy_sha256: str | None = None,
 ) -> Iterator[PanelDocument]:
+    collection_kinds = runner_collection_kinds(runners)
+    if "{tagging_policy}" in template:
+        raise ValueError("Render the tagging policy before collecting the panel")
     if len(runners) != 2 or template.count("{document_json}") != 1:
         raise ValueError("require two runners and exactly one document placeholder")
     identities = (
@@ -505,6 +526,8 @@ def collect_panel(
         # Preserve existing MCP checkpoint fingerprints. Bind inline checkpoints to the
         # sources that used the table and the exact prompt they received.
         fingerprint_parts: list[object] = [CHECKPOINT_VERSION, prompt, ontology_sha256, identities]
+        if policy_sha256 is not None:
+            fingerprint_parts.append(policy_sha256)
         if inline_sources and candidate_lookup is not None:
             candidates = candidate_lookup(document.text)
             inline_template = (
@@ -533,8 +556,15 @@ def collect_panel(
             if relocate and not path.exists():
                 raise ValueError(f"no stored panel checkpoint for {document.document_id}")
             replies = {}
+            saved_replies = {}
             if path.exists():
-                checkpoint = PanelDocument.model_validate_json(path.read_bytes())
+                saved = json.loads(path.read_bytes())
+                saved_replies = saved["replies"]
+                # Parsed tags are derived data, including when they no longer match the schema.
+                checkpoint = PanelDocument.model_validate({
+                    **saved,
+                    "replies": {source: {**reply, "tags": []} for source, reply in saved_replies.items()},
+                })
                 if checkpoint.fingerprint != fingerprint and inline_sources:
                     # Retry and relocate with the exact table the checkpoint attests to.
                     for lookup in legacy_candidate_lookups:
@@ -556,6 +586,7 @@ def collect_panel(
             candidate_iris = frozenset(row.card.iri for row in candidates)
             locator = _SpanLocator(document.text)
             for source, run in sorted(runners.items()):
+                expected_kind = collection_kinds[source]
                 previous = replies.get(source)
                 parse = partial(
                     parse_panel_reply,
@@ -571,26 +602,18 @@ def collect_panel(
                 if (
                     previous is not None
                     and previous.raw_reply is not None
-                    and (relocate or previous.has_collection_evidence)
+                    and (relocate or previous.verifies_collection(expected_kind))
                 ):
                     placement_changed = previous.placement_version != PLACEMENT_VERSION
+                    result = parse(RunnerReply(previous.raw_reply))
+                    collection = previous.collection
+                    # Retry failures already recorded by the old run. A newly
+                    # rejected placement is reported as such on this pass.
                     if (
-                        relocate
-                        or placement_changed
-                        or previous.reply_version != REPLY_VERSION
-                        or previous.harness_version != HARNESS_VERSION
+                        not relocate and not result.succeeded
+                        and (not placement_changed or previous.error is not None)
                     ):
-                        result = parse(RunnerReply(previous.raw_reply))
-                        collection = previous.collection
-                        # Retry failures already recorded by the old run. A newly
-                        # rejected placement is reported as such on this pass.
-                        if (
-                            not relocate and not result.succeeded
-                            and (not placement_changed or not previous.succeeded)
-                        ):
-                            result = None
-                    elif previous.succeeded:
-                        continue
+                        result = None
                 if result is None:
                     try:
                         reply = None if relocate else run(
@@ -607,7 +630,7 @@ def collect_panel(
                     )
                 if result.raw_reply is not None:
                     result = result.model_copy(update={"collection": collection})
-                    if not result.has_collection_evidence:
+                    if not result.verifies_collection(expected_kind):
                         result = result.model_copy(update={"error": "unverified"})
                 if result.error:
                     LOGGER.warning(
@@ -633,10 +656,14 @@ def collect_panel(
                         result.dropped_boundary,
                     )
                 replies[source] = result
-                row = PanelDocument(
-                    fingerprint=fingerprint, document_id=document.document_id, replies=replies
-                )
-                _atomic_write(path, row.model_dump(mode="json"))
+                serialized = result.model_dump(mode="json")
+                if serialized != saved_replies.get(source):
+                    saved_replies[source] = serialized
+                    _atomic_write(path, {
+                        "fingerprint": fingerprint,
+                        "document_id": document.document_id,
+                        "replies": saved_replies,
+                    })
             # Keep the document lock through consumer publication so a partial revision
             # cannot overwrite a completed job from a concurrent resume.
             yield PanelDocument(
@@ -687,6 +714,7 @@ def _decode_envelope(raw: str) -> object:
 
 @dataclass(frozen=True)
 class LookupCodexRunner:
+    collection_kind: ClassVar[CollectionKind] = "event_stream"
     model: str
     timeout: float = 900
     lookup_mode: LookupMode = "mcp"
@@ -754,9 +782,14 @@ class LookupCodexRunner:
             if not isinstance(event, dict) or not isinstance(event.get("type"), str):
                 raise ValueError("invalid Codex panel event")
             last_type = event["type"]
-            if last_type in {"turn.started", "turn.failed"}:
-                active_turn = last_type == "turn.started"
-                turn_number += int(active_turn)
+            if last_type == "turn.started":
+                if active_turn:
+                    raise ValueError("Codex panel started an overlapping turn")
+                active_turn = True
+                turn_number += 1
+                answer = None
+            elif last_type == "turn.failed":
+                active_turn = False
                 answer = None
             elif last_type == "turn.completed":
                 if not active_turn:
@@ -786,6 +819,7 @@ class LookupCodexRunner:
 
 @dataclass(frozen=True)
 class LookupClaudeRunner:
+    collection_kind: ClassVar[CollectionKind] = "single_object"
     model: str
     timeout: float = 900
     lookup_mode: LookupMode = "mcp"
@@ -818,6 +852,8 @@ class LookupClaudeRunner:
         result = _decode_envelope(_run_cli(argv, prompt, cwd, self.timeout))
         if (
             not isinstance(result, dict)
+            or result.get("type") != "result"
+            or result.get("subtype") != "success"
             or result.get("is_error") is not False
             or not isinstance(result.get("result"), str)
         ):
@@ -825,7 +861,8 @@ class LookupClaudeRunner:
         return CollectedReply(
             result["result"],
             CollectionEvidence(
-                harness_version=HARNESS_VERSION, completion=NonErrorResult(is_error=result["is_error"])
+                harness_version=HARNESS_VERSION,
+                completion=NonErrorResult(is_error=False, answer_sha256=_answer_digest(result["result"])),
             ),
         )
 
