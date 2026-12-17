@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from collections.abc import Sequence
 from functools import partial
 from pathlib import Path
@@ -14,6 +15,7 @@ from folio_eval.panel_tag import (
     LookupClaudeRunner,
     LookupCodexRunner,
     NarrativeSources,
+    PanelReply,
     collect_panel,
     lookup_workspace,
 )
@@ -25,7 +27,7 @@ from folio_eval.synthetic_checkpoint import _atomic_write
 from folio_eval.verifier_collect import Runner
 from pydantic import TypeAdapter
 
-DEFAULT_TEMPLATE = Path(__file__).parent / "spanbench/h0/prompt_template_v1.md"
+DEFAULT_TEMPLATE = Path(__file__).parent / "spanbench/h0/prompt_template_v2.md"
 
 
 def run_panel(
@@ -38,6 +40,7 @@ def run_panel(
     model_identities: dict[str, str],
     passage_gold: dict[str, set[str]],
     narrative_sources: NarrativeSources | None = None,
+    relocate: bool = False,
 ) -> None:
     by_id = {doc.document_id: doc for doc in documents}
     if len(by_id) != len(documents):
@@ -47,6 +50,7 @@ def run_panel(
     if narrative_sources is not None and narrative_sources.keys() - by_id.keys():
         raise ValueError("unknown document IDs in narrative sources")
     per_document: dict[str, object] = {}
+    tag_counts_by_source = {source: Counter(PanelReply().tag_counts()) for source in runners}
     predictions: dict[str, list[SpanAnnotation]] = {source: [] for source in runners}
     merged_tags: list[SpanAnnotation] = []
     complete: set[str] = set()
@@ -74,6 +78,7 @@ def run_panel(
             concept_exists=concept_exists,
             model_identities=model_identities,
             narrative_sources=narrative_sources,
+            relocate=relocate,
         ):
             document = by_id[collected.document_id]
             votes = {name: reply.tags for name, reply in collected.replies.items()}
@@ -97,17 +102,20 @@ def run_panel(
             )
             job_id = job["cache"]["jobId"]
             _atomic_write(output / "jobs" / f"{job_id}.json", job)
+            replies = {}
+            for name, reply in collected.replies.items():
+                tag_counts = reply.tag_counts()
+                tag_counts_by_source[name].update(tag_counts)
+                replies[name] = {
+                    **tag_counts,
+                    "tag_count": len(reply.tags),
+                    "succeeded": reply.succeeded,
+                    "error": reply.error,
+                    "unknown_concepts": reply.unknown_concepts,
+                }
             per_document[document.document_id] = {
                 "agreement": result.agreement.to_json() if paired else None,
-                "replies": {
-                    name: {
-                        "tag_count": len(reply.tags),
-                        "succeeded": reply.succeeded,
-                        "error": reply.error,
-                        "unknown_concepts": reply.unknown_concepts,
-                    }
-                    for name, reply in collected.replies.items()
-                },
+                "replies": replies,
                 "job_id": job_id,
             }
         scored_gold = {key: passage_gold[key] for key in passage_gold.keys() & complete}
@@ -116,6 +124,7 @@ def run_panel(
             "models": model_identities,
             "agreement": Counts(tp, fp, fn).to_json(),
             "coverage": {"complete": len(complete), "total": len(documents)},
+            "tag_counts_by_source": tag_counts_by_source,
             "documents": per_document,
             "passage_strict": {
                 "models": {
@@ -146,6 +155,11 @@ def main() -> None:
     )
     parser.add_argument("--claude-model", required=True)
     parser.add_argument("--codex-model", required=True)
+    parser.add_argument(
+        "--relocate",
+        action="store_true",
+        help="Rebuild review jobs and reports from stored raw replies using the original inputs",
+    )
     args = parser.parse_args()
     documents = TypeAdapter(list[SpanDocument]).validate_json(args.documents.read_bytes())
     gold = (
@@ -172,6 +186,7 @@ def main() -> None:
         model_identities={"claude": args.claude_model, "codex": args.codex_model},
         passage_gold=gold,
         narrative_sources=sources,
+        relocate=args.relocate,
     )
 
 

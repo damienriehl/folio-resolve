@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -14,8 +15,9 @@ import tempfile
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import Field, ValidationError
 
@@ -32,10 +34,12 @@ from .synthetic_checkpoint import _atomic_write
 from .verifier_collect import Runner, RunnerReply
 
 LOGGER = logging.getLogger(__name__)
-CHECKPOINT_VERSION = 1
+CHECKPOINT_VERSION = 2
 ENV = "/usr/bin/env"
 ConceptExists = Callable[[str, Layer], bool]
 NarrativeSources = Mapping[str, Sequence[tuple[int, int]]]
+_LocationFailure = Literal["unlocatable", "ambiguous"]
+_WHITESPACE = re.compile(r"\s+")
 
 
 class _Rejected(SpanRecord):
@@ -44,13 +48,13 @@ class _Rejected(SpanRecord):
 
 
 class _ProposedTag(SpanRecord):
-    start: Annotated[int, Field(ge=0, strict=True)]
-    end: Annotated[int, Field(gt=0, strict=True)]
-    text: str
+    quote: str
+    before: str
+    after: str
     layer: Layer
     concept: Nonempty
     confidence: Annotated[float, Field(ge=0, le=1, strict=True)]
-    reason: Nonempty
+    reason: Nonempty | None = None
     rejected_candidates: tuple[_Rejected, ...]
 
 
@@ -58,14 +62,87 @@ class _Proposal(SpanRecord):
     tags: tuple[_ProposedTag, ...]
 
 
+def _unique_match(text: str, phrase: str) -> int | _LocationFailure:
+    start = text.find(phrase)
+    if start == -1:
+        return "unlocatable"
+    if text.find(phrase, start + 1) != -1:
+        return "ambiguous"
+    return start
+
+
+@dataclass(frozen=True)
+class _SpanLocator:
+    text: str
+
+    @cached_property
+    def normalized(self) -> tuple[str, list[int]]:
+        # Map each normalized character boundary back to a source code-point offset.
+        offsets: list[int] = []
+        end = 0
+        for run in _WHITESPACE.finditer(self.text):
+            offsets.extend(range(end, run.start() + 1))
+            end = run.end()
+        offsets.extend(range(end, len(self.text) + 1))
+        return _WHITESPACE.sub(" ", self.text), offsets
+
+    def locate(self, tag: _ProposedTag) -> tuple[int, int] | _LocationFailure:
+        if not tag.quote.strip():
+            return "unlocatable"
+
+        match = _unique_match(self.text, tag.before + tag.quote + tag.after)
+        if isinstance(match, int):
+            start = match + len(tag.before)
+            return start, start + len(tag.quote)
+        if match == "ambiguous":
+            return match
+
+        text, offsets = self.normalized
+        before, quote, after = (
+            _WHITESPACE.sub(" ", part) for part in (tag.before, tag.quote, tag.after)
+        )
+        # If a whitespace run crosses a quote boundary, include it in the source slice.
+        if before.endswith(" ") and quote.startswith(" "):
+            before = before[:-1]
+        if quote.endswith(" ") and after.startswith(" "):
+            after = after[1:]
+        match = _unique_match(text, before + quote + after)
+        if isinstance(match, int):
+            start = match + len(before)
+            return offsets[start], offsets[start + len(quote)]
+        if match == "ambiguous":
+            return match
+
+        match = _unique_match(text, quote)
+        if isinstance(match, int):
+            return offsets[match], offsets[match + len(quote)]
+        return match
+
+
 class PanelReply(SpanRecord):
     tags: tuple[SpanAnnotation, ...] = ()
     unknown_concepts: int = 0
     error: str | None = None
+    raw_reply: str | None = None
+    tags_returned: int = 0
+    dropped_unlocatable: int = 0
+    dropped_ambiguous: int = 0
+    dropped_unknown_concept: int = 0
+    dropped_outside_narrative: int = 0
 
     @property
     def succeeded(self) -> bool:
         return self.error is None
+
+    def tag_counts(self) -> dict[str, int]:
+        return {
+            "tags_returned": self.tags_returned,
+            "located": len(self.tags),
+            "dropped_unlocatable": self.dropped_unlocatable,
+            "dropped_ambiguous": self.dropped_ambiguous,
+            "dropped_unknown_concept": self.dropped_unknown_concept,
+            "dropped_outside_narrative": self.dropped_outside_narrative,
+        }
 
 
 class PanelDocument(SpanRecord):
@@ -85,21 +162,25 @@ def parse_panel_reply(
     try:
         parsed = _Proposal.model_validate_json(reply.events)
     except ValidationError:
-        return PanelReply(error="invalid_response")
+        return PanelReply(error="invalid_response", raw_reply=reply.events)
+    locator = _SpanLocator(document.text)
     tags: list[SpanAnnotation] = []
-    unknown = 0
+    unlocatable = ambiguous = outside_narrative = unknown = unknown_candidates = 0
     for proposed in parsed.tags:
-        if (
-            proposed.start >= proposed.end
-            or proposed.end > len(document.text)
-            or document.text[proposed.start : proposed.end] != proposed.text
-        ):
-            return PanelReply(error="span_text_mismatch")
+        location = locator.locate(proposed)
+        if location == "unlocatable":
+            unlocatable += 1
+            continue
+        if location == "ambiguous":
+            ambiguous += 1
+            continue
+        start, end = location
         if (
             narrative is not None
             and proposed.layer != "individual"
-            and not any(start <= proposed.start and proposed.end <= end for start, end in narrative)
+            and not any(lo <= start and end <= hi for lo, hi in narrative)
         ):
+            outside_narrative += 1
             continue
         if not concept_exists(proposed.concept, proposed.layer):
             unknown += 1
@@ -115,12 +196,13 @@ def parse_panel_reply(
                     )
                 )
             else:
-                unknown += 1
+                unknown_candidates += 1
         tags.append(
             SpanAnnotation(
                 document_id=document.document_id,
-                start=proposed.start,
-                end=proposed.end,
+                start=start,
+                end=end,
+                text=document.text[start:end],
                 layer=proposed.layer,
                 concept=proposed.concept,
                 confidence=proposed.confidence,
@@ -129,7 +211,16 @@ def parse_panel_reply(
                 lineage=(LineageStep(stage="panel_tag", source=source, reason=proposed.reason),),
             )
         )
-    return PanelReply(tags=tuple(tags), unknown_concepts=unknown)
+    return PanelReply(
+        tags=tuple(tags),
+        unknown_concepts=unknown + unknown_candidates,
+        raw_reply=reply.events,
+        tags_returned=len(parsed.tags),
+        dropped_unlocatable=unlocatable,
+        dropped_ambiguous=ambiguous,
+        dropped_unknown_concept=unknown,
+        dropped_outside_narrative=outside_narrative,
+    )
 
 
 def _read_checkpoint(
@@ -156,6 +247,7 @@ def collect_panel(
     concept_exists: ConceptExists,
     model_identities: Mapping[str, str] | None = None,
     narrative_sources: NarrativeSources | None = None,
+    relocate: bool = False,
 ) -> Iterator[PanelDocument]:
     if len(runners) != 2 or template.count("{document_json}") != 1:
         raise ValueError("require two runners and exactly one document placeholder")
@@ -179,7 +271,7 @@ def collect_panel(
                 "\n\nFor class and property tags, the narrative scope overrides the full-text "
                 "directions above. Each class or property span must be wholly inside one of these "
                 f"half-open code-point ranges: {json.dumps(narrative)}. "
-                "Tag individuals across the full text. Keep all offsets relative to the full text."
+                "Tag individuals across the full text. Copy quotes and context from the full text."
             )
         fingerprint = hashlib.sha256(
             json.dumps(
@@ -195,6 +287,8 @@ def collect_panel(
         # a successful reply with an earlier read of the partial checkpoint.
         with path.with_suffix(".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            if relocate and not path.exists():
+                raise ValueError(f"no stored panel checkpoint for {document.document_id}")
             replies = (
                 _read_checkpoint(path, fingerprint, document.document_id, runners).replies
                 if path.exists()
@@ -202,12 +296,24 @@ def collect_panel(
             )
             for source, run in sorted(runners.items()):
                 previous = replies.get(source)
-                if previous is not None and previous.succeeded:
-                    continue
-                try:
-                    reply = run(prompt, cwd)
-                except (ValueError, subprocess.SubprocessError, FileNotFoundError):
-                    result = PanelReply(error="runner_failed")
+                if relocate:
+                    raw_reply = previous.raw_reply if previous is not None else None
+                    if previous is not None and raw_reply is None:
+                        if previous.succeeded:
+                            raise ValueError(
+                                f"no stored raw reply for {document.document_id} ({source})"
+                            )
+                        continue
+                    reply = RunnerReply(raw_reply) if raw_reply is not None else None
+                else:
+                    if previous is not None and previous.succeeded:
+                        continue
+                    try:
+                        reply = run(prompt, cwd)
+                    except (ValueError, subprocess.SubprocessError, FileNotFoundError):
+                        reply = None
+                if reply is None:
+                    result = PanelReply(error="missing_reply" if relocate else "runner_failed")
                 else:
                     result = parse_panel_reply(
                         reply, document, source, concept_exists, narrative=narrative
@@ -225,6 +331,14 @@ def collect_panel(
                         document.document_id,
                         source,
                         result.unknown_concepts,
+                    )
+                if result.dropped_unlocatable or result.dropped_ambiguous:
+                    LOGGER.warning(
+                        "panel tags dropped for %s (%s): %d unlocatable, %d ambiguous",
+                        document.document_id,
+                        source,
+                        result.dropped_unlocatable,
+                        result.dropped_ambiguous,
                     )
                 replies[source] = result
                 row = PanelDocument(

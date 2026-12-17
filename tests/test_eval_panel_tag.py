@@ -8,9 +8,9 @@ from folio_eval.verifier_collect import RunnerReply
 TEMPLATE = "Independently tag this document. {document_json}"
 HASH = "a" * 64
 TAG = {
-    "start": 0,
-    "end": 5,
-    "text": "Claim",
+    "quote": "Claim",
+    "before": "",
+    "after": "",
     "layer": "class",
     "concept": "class-1",
     "confidence": 0.83,
@@ -56,23 +56,74 @@ def collect(documents, first, second, output):
     )
 
 
-def test_quote_mismatch_rejects_reply_logs_and_continues(tmp_path, caplog):
-    panel = collect(
-        [document(text="Other title"), document(1)], FakeRunner(), FakeRunner(), tmp_path / "out"
-    )
-    assert panel[0].replies["first"].error == "span_text_mismatch"
-    assert panel[0].replies["first"].tags == ()
-    assert "span_text_mismatch" in caplog.text
+def test_unlocatable_tag_drops_individually_logs_and_continues(tmp_path, caplog):
+    first = FakeRunner([TAG, {**TAG, "quote": "Other"}])
+    panel = collect([document(), document(1)], first, FakeRunner(), tmp_path / "out")
+    reply = panel[0].replies["first"]
+    assert reply.succeeded
+    assert reply.tags_returned == 2
+    assert reply.dropped_unlocatable == 1
+    assert [tag.text for tag in reply.tags] == ["Claim"]
+    assert "unlocatable" in caplog.text
     assert len(panel[1].replies["first"].tags) == 1
+
+
+@pytest.mark.parametrize(
+    ("text", "quote", "before", "after", "expected"),
+    [
+        ("A force\n\tclaim", "force claim", "", "", (2, 14, "force\n\tclaim")),
+        (
+            "Claim here. Other\nClaim there. Claim here.",
+            "Claim",
+            "Other ",
+            " there.",
+            (18, 23, "Claim"),
+        ),
+        ("🙂 Claim", "Claim", "", "", (2, 7, "Claim")),
+        ("Unique Claim!", "Claim", "wrong context", "!", (7, 12, "Claim")),
+    ],
+    ids=["line-wrap", "normalized-context", "astral", "unique-quote"],
+)
+def test_located_offset_slices_original_source(text, quote, before, after, expected):
+    proposed = {**TAG, "quote": quote, "before": before, "after": after}
+    reply = RunnerReply(json.dumps({"tags": [proposed]}))
+    doc = document(text=text)
+    result = parse_panel_reply(reply, doc, "first", concept_exists)
+    (tag,) = result.tags
+    assert (tag.start, tag.end, tag.text) == expected
+    assert tag.quoted_text(doc) == tag.text
+
+
+def test_one_tag_locates_only_the_contextual_occurrence():
+    doc = document(text="First Claim; Second Claim; Third Claim.")
+    proposal = {**TAG, "before": "Second ", "after": ";"}
+    result = parse_panel_reply(
+        RunnerReply(json.dumps({"tags": [proposal]})), doc, "first", concept_exists
+    )
+    (tag,) = result.tags
+    assert (tag.start, tag.end, tag.text) == (20, 25, "Claim")
+
+
+def test_nested_quotes_both_locate():
+    doc = document(text="Excessive Force Claim")
+    reply = RunnerReply(json.dumps({"tags": [{**TAG, "quote": doc.text}, TAG]}))
+    result = parse_panel_reply(reply, doc, "first", concept_exists)
+    assert [(tag.start, tag.end, tag.text) for tag in result.tags] == [
+        (0, 21, "Excessive Force Claim"),
+        (16, 21, "Claim"),
+    ]
 
 
 def test_unknown_concept_is_dropped_and_counted():
     missing = {**TAG, "concept": "missing"}
     wrong_layer = {**TAG, "layer": "property"}
-    reply = RunnerReply(json.dumps({"tags": [TAG, missing, wrong_layer]}))
+    with_rejected = {**TAG, "rejected_candidates": [{"concept": "missing", "reason": "Too broad."}]}
+    reply = RunnerReply(json.dumps({"tags": [with_rejected, missing, wrong_layer]}))
     result = parse_panel_reply(reply, document(), "first", concept_exists)
-    assert result.unknown_concepts == 2
+    assert result.dropped_unknown_concept == 2
+    assert result.unknown_concepts == 3
     assert [tag.concept for tag in result.tags] == ["class-1"]
+    assert not result.tags[0].rejected_candidates
 
 
 def test_resume_from_fourth_document_matches_uninterrupted_run(tmp_path):
@@ -188,9 +239,7 @@ def test_fake_panel_end_to_end_writes_jobs_and_definition_split(ontology_file, t
             **TAG,
             "concept": root + "Rasserted",
             "layer": "property",
-            "start": 6,
-            "end": 14,
-            "text": "asserted",
+            "quote": "asserted",
         },
     ]
     out = tmp_path / "output"
@@ -214,7 +263,7 @@ def test_fake_panel_end_to_end_writes_jobs_and_definition_split(ontology_file, t
     assert report["passage_strict"]["merged"]["by_definition"]["no_definition"]["fn"] == 1
 
 
-def test_failed_quote_retries_only_failed_source_and_excludes_incomplete_pair(
+def test_invalid_reply_retries_only_failed_source_and_excludes_incomplete_pair(
     ontology_file, tmp_path
 ):
     from run_panel_tag import run_panel
@@ -238,13 +287,21 @@ def test_failed_quote_retries_only_failed_source_and_excludes_incomplete_pair(
         return json.loads((output / "panel-report.json").read_text())
 
     def failed_first(prompt, cwd):
-        return FakeRunner({**voted, "text": "Other"} if "doc-0" in prompt else voted)(prompt, cwd)
+        if "doc-0" in prompt:
+            return RunnerReply('{"tags": "not an array"}')
+        return FakeRunner(voted)(prompt, cwd)
 
     report = run(failed_first)
     assert report["agreement"]["tp"] == 1
     assert report["agreement"]["fp"] == report["agreement"]["fn"] == 0
     assert report["documents"]["doc-0"]["agreement"] is None
-    assert report["documents"]["doc-0"]["replies"]["b"]["error"] == "span_text_mismatch"
+    replies = report["documents"]["doc-0"]["replies"]
+    assert replies["b"]["error"] == "invalid_response"
+    assert replies["a"]["succeeded"] and replies["a"]["located"] == 1
+    assert any(
+        json.loads(path.read_text())["replies"]["b"]["raw_reply"] == '{"tags": "not an array"}'
+        for path in (output / "checkpoints").glob("*.json")
+    )
     assert report["coverage"] == {"complete": 1, "total": 2}
     for metrics in [
         *report["passage_strict"]["models"].values(),
@@ -258,6 +315,110 @@ def test_failed_quote_retries_only_failed_source_and_excludes_incomplete_pair(
     assert len(corrected.prompts) == 1 and "doc-0" in corrected.prompts[0]
     assert resumed["coverage"] == {"complete": 2, "total": 2}
     assert resumed["agreement"]["tp"] == 2
+
+
+def test_report_counts_identical_context_as_ambiguous_by_source_and_document(
+    ontology_file, tmp_path
+):
+    from run_panel_tag import run_panel
+
+    voted = {**TAG, "concept": "https://folio.openlegalstandard.org/Rclaim"}
+    tags = [
+        {**voted, "before": "A ", "after": " here"},
+        {**voted, "quote": "Missing"},
+        {**voted, "quote": "Other", "concept": "unknown"},
+        {**voted, "quote": "Other"},
+    ]
+    run_panel(
+        [document(text="A Claim here. A Claim here. Other.")],
+        {"a": FakeRunner(tags), "b": FakeRunner(tags[-1])},
+        ontology=ontology_file,
+        template=TEMPLATE,
+        output=tmp_path,
+        model_identities={"a": "fake", "b": "fake"},
+        passage_gold={},
+    )
+    report = json.loads((tmp_path / "panel-report.json").read_text())
+    expected = {
+        "tags_returned": 4,
+        "located": 1,
+        "dropped_ambiguous": 1,
+        "dropped_unlocatable": 1,
+        "dropped_unknown_concept": 1,
+    }
+    replies = report["documents"]["doc-0"]["replies"]
+    assert {key: replies["a"][key] for key in expected} == expected
+    assert [replies["b"][key] for key in expected] == [1, 1, 0, 0, 0]
+    assert {key: report["tag_counts_by_source"]["a"][key] for key in expected} == expected
+    assert report["coverage"] == {"complete": 1, "total": 1}
+    (job_file,) = (tmp_path / "jobs").glob("*.json")
+    annotations = json.loads(job_file.read_text())["cache"]["job"]["result"]["annotations"]
+    assert [annotation["span"]["text"] for annotation in annotations] == ["Other"]
+
+
+def test_cli_relocates_stored_raw_reply_to_identical_output(ontology_file, tmp_path, monkeypatch):
+    import sys
+
+    import run_panel_tag
+
+    cli = run_panel_tag
+    assert cli.DEFAULT_TEMPLATE.name == "prompt_template_v2.md"
+    template = cli.DEFAULT_TEMPLATE.read_text()
+    assert "one tag per occurrence" in template
+    assert "The harness computes offsets." in template
+    voted = {**TAG, "quote": "force claim", "concept": "https://folio.openlegalstandard.org/Rclaim"}
+    text = "A force\nclaim"
+    doc = document(text=text)
+    docs_path = tmp_path / "documents.json"
+    docs_path.write_text(json.dumps([doc.model_dump()]))
+    output = tmp_path / "out"
+    cli.run_panel(
+        [doc],
+        {"claude": FakeRunner(voted), "codex": FakeRunner(voted)},
+        ontology=ontology_file,
+        template=template,
+        output=output,
+        model_identities={"claude": "fake", "codex": "fake"},
+        passage_gold={},
+    )
+    report = output / "panel-report.json"
+    (job,) = (output / "jobs").glob("*.json")
+    (checkpoint,) = (output / "checkpoints").glob("*.json")
+    before = {path: path.read_bytes() for path in (report, job, checkpoint)}
+    saved = json.loads(before[checkpoint])
+    for reply in saved["replies"].values():
+        assert reply["raw_reply"] == json.dumps({"tags": [voted]})
+        assert reply["tags"][0]["text"] == "force\nclaim"
+        reply["tags"] = []
+    checkpoint.write_text(json.dumps(saved))
+    report.unlink()
+    job.unlink()
+
+    def unexpected_call(*args):
+        pytest.fail("relocation must not call a panel runner")
+
+    monkeypatch.setattr(cli, "LookupClaudeRunner", lambda _: unexpected_call)
+    monkeypatch.setattr(cli, "LookupCodexRunner", lambda _: unexpected_call)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_panel_tag",
+            "--relocate",
+            "--documents",
+            str(docs_path),
+            "--ontology",
+            str(ontology_file),
+            "--output",
+            str(output),
+            "--claude-model",
+            "fake",
+            "--codex-model",
+            "fake",
+        ],
+    )
+    cli.main()
+    assert {path: path.read_bytes() for path in before} == before
 
 
 def test_success_is_checkpointed_before_the_other_runner_is_interrupted(tmp_path):
@@ -388,21 +549,21 @@ def test_billing_sources_scope_classes_and_properties_to_narrative(
     root = "https://folio.openlegalstandard.org/"
     votes = (
         [
-            {**TAG, "start": 0, "end": 4, "text": "Plea", "concept": root + "Rplea", "layer": layer}
+            {**TAG, "quote": "Plea", "concept": root + "Rplea", "layer": layer}
             for layer in ("class", "individual")
         ]
         + [
             {
                 **TAG,
-                "start": start,
-                "end": start + 8,
-                "text": "asserted",
+                "quote": "asserted",
+                "before": before,
+                "after": after,
                 "concept": root + "Rasserted",
                 "layer": "property",
             }
-            for start in (5, 14)
+            for before, after in (("Plea ", "\n"), ("\n", " Claim"))
         ]
-        + [{**TAG, "start": 23, "end": 28, "concept": root + "Rclaim"}]
+        + [{**TAG, "concept": root + "Rclaim"}]
     )
     runners = {"a": FakeRunner(votes), "b": FakeRunner(votes)}
     monkeypatch.setattr(run_panel_tag, "LookupClaudeRunner", lambda _: runners["a"])

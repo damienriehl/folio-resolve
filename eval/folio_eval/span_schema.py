@@ -51,6 +51,7 @@ class SpanAnnotation(SpanRecord):
     reviewer_verdict: VerdictAction = "unreviewed"
     final_concept: Nonempty | None = None
     lineage: tuple[LineageStep, ...] = ()
+    text: str | None = None
 
     @model_validator(mode="after")
     def check_span_and_verdict(self) -> Self:
