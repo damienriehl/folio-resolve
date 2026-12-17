@@ -16,8 +16,8 @@ execution: code
 - **Means:** A frontier-model gold pass he validates in the folio-enrich review screen, then a sequence of experiments (lane recall, judge bake-off, taxonomy mapping) scored against that gold.
 - **Product authority:** Damien, in session on 2026-12-17. Experiments are benchmark evidence; the 2026-09-21 adoption gate in `docs/migration/SCHEDULE.md` still governs any change to a consumer's production pipeline.
 - **Authority order:** Product Contract Requirements win on behavior; Planning Contract KTDs win on mechanism; units implement both and amend neither.
-- **Stop conditions:** Stop a unit at an external blocker instead of substituting another route. Stop any paid run before the call that would cross the R11 cap.
-- **Execution profile:** Codex workers implement each unit against fake runners; the orchestrator verifies artifacts, runs every live model call, and ships. The work ships as five pull requests, grouped under Implementation Units.
+- **Stop conditions:** Stop a unit at an external blocker instead of substituting another route. Stop any paid run before the batch that would cross the KTD9 cap.
+- **Execution profile:** Codex workers implement each unit against fake runners; the orchestrator verifies artifacts, runs every live model call, and ships. The work ships as eight pull requests, grouped under Implementation Units.
 - **Open blockers:** none for H0 and H1. H2's Jev arm needs Damien to store his Jev key with the paste-safe prompt.
 
 Product Contract preservation: changed — R4 and R5 now name a two-model panel, R19 adds answers as real documents, and R21 adds a check of Damien's verdicts. Damien directed all three on 2026-12-17.
@@ -88,7 +88,7 @@ Decision models changed since September: Damien now has Jev access, OpenAI shipp
 
 - R9. One judge contract serves every method: passage, context, candidates with their concept cards and lane provenance go in; a probability per candidate and a no-match probability come out.
 - R10. The bake-off scores Jev, Laya without fine-tuning, and a cheap LLM giving yes-or-no probabilities, on a shortlist where the gold concept is guaranteed present. OpenAI's Decisions API joins when access exists.
-- R11. Every arm reports strict precision, recall, and F1, the no-match false-positive rate, calibration error after fitting on a held-out fold, and cost per 1,000 passages.
+- R11. Every arm reports strict precision, recall, and F1, the no-match false-positive rate, calibration error after fitting on a held-out fold, and cost per 1,000 passages. Jev spend stays within the $10 cap.
 
 **H4: taxonomy mapping**
 
@@ -144,15 +144,16 @@ Decision models changed since September: Damien now has Jev access, OpenAI shipp
 
 ### Key Technical Decisions
 
-- KTD1. **A new span-evaluation lane, beside the frozen campaign.** New modules under `eval/folio_eval/` and new data under `eval/spanbench/` hold the span-level work. Nothing under `eval/synthetic/`, the September reports, or `src/folio_resolve/` changes for H0, because `docs/solutions/2026-09-30-frozen-evidence-blocks-library-edits.md` records what library edits do to frozen evidence. Governs R16, R18.
-- KTD2. **The interchange format is folio-enrich's job file.** The panel exporter writes the same payload shape as `frontend/demos/<slug>.json` in folio-enrich (a `cache.job` with annotations, properties, and individuals), so the main view loads H0 output through its existing demo loader and server-side seeding. Governs R12, R16.
-- KTD3. **Near misses ride on folio-enrich's existing backup concepts.** A concept record already has a `backup` state, and `backend/app/api/routes/enrich.py` already promotes a backup to primary, singly or across every tag that shares the concept. The exporter fills backups from the panel's rejected candidates; folio-enrich gains the reason text and the same treatment for property and individual tags where it is missing. Governs R5, R13.
-- KTD4. **folio-python supplies all tree knowledge.** Concept cards, parent paths, sibling lists, the parent-or-child credit in R18, and the R6 tree-descent lane all read ancestors and descendants through folio-python, pinned to one ontology snapshot whose hash every report cites. Governs R1, R6, R18.
-- KTD5. **Model calls go through an injectable runner.** The pattern is `eval/folio_eval/verifier_collect.py`: a `Runner` protocol, a Codex runner, and fake runners in tests. This lane adds a headless-Claude runner and, later, a Jev runner. Workers test against fakes only; the orchestrator runs live collections. Governs R4, R8, R10.
-- KTD6. **Panel merge keeps both voices.** Tags are keyed by span, layer, and concept. A key both models produced becomes a primary with two agreeing sources. A key only one produced becomes a primary marked single-source, and when the other model tagged the same span and layer differently, each becomes the other's backup. Confidence for ordering (R20) is lowest for disagreements, then single-source tags, then agreements. Governs R5, R7, R20.
+- KTD1. **A new span-evaluation lane, beside the frozen campaign.** New modules under `eval/folio_eval/` and new data under `eval/spanbench/` hold the span-level work. Nothing under `eval/synthetic/`, the September reports, or `src/folio_resolve/` changes for H0. The reason is isolation: experiment code that has not earned a place in the released library stays out of it. Governs R16, R18.
+- KTD2. **The interchange format is folio-enrich's job file.** The panel exporter writes folio-enrich's job shape: a `cache.job` whose `result` holds `annotations`, `properties`, and `individuals`, as in `frontend/demos/rich_motion.json`. Each file must pass `Job.model_validate`, carry status `completed`, and give every individual a class link that resolves, because folio-enrich's startup and its demo-data tests enforce all three.
+- KTD11. **Review sets are real jobs, not demos.** Demo mode reloads from the static file and reseeds on every restart, which would erase verdicts. Review sets live in their own directory, seed only when the job is absent from the store, and open through the existing `?job=<id>` loader. Governs R12, R15. Governs R12, R16.
+- KTD3. **Near misses ride on folio-enrich's existing backup concepts.** For class tags, a concept record already has a `backup` state, `backend/app/api/routes/enrich.py` already promotes a backup to primary (singly or across every tag sharing the concept), and the tag popover already lists alternatives. The exporter fills backups from the panel's rejected candidates, and folio-enrich adds the reason and source fields. Property and individual tags hold one concept each today, with no alternates, reject, promote, or feedback; U12 builds that plumbing. Governs R5, R13.
+- KTD4. **folio-python supplies all tree knowledge.** Concept cards, parent paths, sibling lists, the parent-or-child credit in R18, and the R6 tree-descent lane all read the tree through folio-python 0.3.6 (the locked version), using its parent and child traversal with a depth limit and deriving siblings from a parent's children. folio-python installs through this repo's `folio` extra. Every report cites the ontology snapshot's hash. Governs R1, R6, R18.
+- KTD5. **Model calls go through an injectable runner.** The pattern is `eval/folio_eval/verifier_collect.py`: a `Runner` protocol, a Codex runner, and fake runners in tests. The existing Codex runner starts in an empty read-only directory with user config ignored, so it cannot look anything up. This lane adds tool-enabled variants for the panel: a headless-Claude runner and a Codex runner that each start in a read-only directory holding a lookup command built on folio-python and the cached ontology. A Jev runner follows. Workers test against fakes only; the orchestrator runs live collections. Governs R4, R8, R10.
+- KTD6. **Panel merge keeps both voices.** Tags are keyed by span, layer, and concept. A key both models produced becomes a primary with two agreeing sources. A key only one produced becomes a primary marked single-source, and when the other model tagged the same span and layer differently, each becomes the other's backup. Review order (R20) comes from a separate review-priority field: disagreements first, then single-source tags, then agreements. It is never encoded as low confidence, because the main view hides tags under 50% confidence by default. Governs R5, R7, R20.
 - KTD7. **Inter-model agreement is reported as a number.** Span-level agreement between the two panel models, before any human review, is the first estimate of how well-defined the task is. Governs R4.
 - KTD8. **Real excerpts live in the repo with a source manifest.** Each excerpt carries its court or agency, docket or accession number, URL, retrieval date, and filer. Excerpts stay short (300 to 500 words). Timekeeping narratives are modeled exemplars unless a publicly filed fee petition supplies real entries. Governs R19.
-- KTD9. **Paid calls reuse the pinned-price guard.** The cumulative guard and canary from `eval/folio_eval/recall_consumers.py` gate the Jev arm: a pinned price with a date, a five-item canary, and a hard stop before the batch that would cross the cap. Governs R11.
+- KTD9. **Paid calls reuse the pinned-price guard.** The cumulative guard and canary from `eval/folio_eval/recall_consumers.py` gate the Jev arm: a pinned price with a date, a five-item canary, and a hard stop before the batch that would cross the cap. That module fixes its cap at $25, so the cap becomes a parameter and the Jev arm passes $10. Governs R11.
 - KTD10. **The judge contract stays in the evaluation lane.** `src/folio_resolve/judge.py` keeps its current verdict protocol. The R9 contract is new code under `eval/folio_eval/` and moves into the library only after a judge clears the R11 report. Governs R9.
 
 ### High-Level Technical Design
@@ -180,19 +181,20 @@ flowchart TB
 
 - The `frontend/demos/` payload shape in folio-enrich is stable enough to target; U4 pins the folio-enrich commit it was read from.
 - A dozen excerpts give too few tags for tight intervals on per-type scores; H0 answers whether the gold is sound, and the sample grows before H1 and H2 claim significance.
-- Headless Claude and Codex can each call FOLIO lookups during tagging, through folio-mcp or a local lookup script.
+- Headless Claude and Codex can each run the KTD5 lookup command during tagging; U5's canary confirms it before the full run.
+- The leak check allowlists only exact FOLIO labels, so real court text may raise false hits. Hits on public text are cleared under the existing generic-vocabulary disposition rule and recorded with the merge.
 
 ### Sequencing
 
-Group A and Group B start together. The live panel run (U5) needs U1 to U4. Damien's review needs U5 and Group B. Groups C, D, and E each start when adjudicated gold exists, and they do not wait on each other.
+Groups A, B1, and B2 start together. The live panel run (U5) needs Group A. Damien's class-layer review needs U5 and Group B1; his property and individual review needs Group B2. The gold pull request follows his answers to U8's list. Then Group C, Group D, and Group E run in that order, because each consumes the one before.
 
 ---
 
 ## Implementation Units
 
-### Group A: span-evaluation foundation (folio-resolve, one pull request)
+### Group A: span-evaluation foundation (folio-resolve, one pull request: U1, U2, U3, U4, U8)
 
-Waits on: nothing.
+Waits on: nothing to start. U3's real excerpts need the orchestrator to fetch the texts first.
 
 #### U1. Concept card and coverage report
 
@@ -213,7 +215,7 @@ Waits on: nothing.
 **Goal:** One schema for tagged output and gold, and a scorer that implements R18.
 **Requirements:** R16, R17, R18, R3.
 **Files:** `eval/folio_eval/span_schema.py` (new), `eval/folio_eval/span_score.py` (new), `eval/run_span_score.py` (new), `tests/test_eval_span_score.py` (new).
-**Approach:** A record holds document id, character offsets, layer, concept, confidence, sources, rejected candidates with reasons, and lineage. The strict table matches on offsets, layer, and concept. The lenient table matches any overlapping span in the same layer whose concept is the gold concept, its parent, or its child. Both tables split by whether the gold concept has a definition, and both report per layer and per document type.
+**Approach:** A record holds document id, character offsets, layer, concept, confidence, review priority, sources, rejected candidates with reasons, reviewer verdict, and lineage. A projection collapses a document's span tags to its set of concepts, so benchmark-derived passages can also be scored against the existing passage-level gold (R4). The strict table matches on offsets, layer, and concept. The lenient table matches any overlapping span in the same layer whose concept is the gold concept, its parent, or its child. Both tables split by whether the gold concept has a definition, and both report per layer and per document type.
 **Test scenarios:**
 - Covers AE6. A class on "Excessive Force Claim" and a property on "Claim" both score as hits against gold holding both.
 - A predicted span one word short of gold misses strictly and hits leniently.
@@ -222,6 +224,7 @@ Waits on: nothing.
 - Duplicate predictions for one key count once.
 - Covers AE4. A gold concept without a definition lands in the no-definition split.
 - An empty prediction set on a document with gold yields recall zero without error.
+- Covers AE2. The projection of a benchmark-derived passage scores against that passage's existing gold under the strict rule.
 **Verification:** A hand-computed fixture of ten tags reproduces exactly.
 
 #### U3. H0 sample and source manifest
@@ -229,7 +232,7 @@ Waits on: nothing.
 **Goal:** The excerpts R19 names exist in the repo, each traceable to its source.
 **Requirements:** R19.
 **Files:** `eval/spanbench/h0/documents/*.txt` (new), `eval/spanbench/h0/manifest.json` (new), `tests/test_eval_spanbench_manifest.py` (new).
-**Approach:** One excerpt per document type at minimum, twelve to sixteen in all, per KTD8. Modeled exemplars are marked `modeled` in the manifest and follow the style of folio-enrich's demo items. A worker has no network, so the orchestrator fetches real documents and hands the worker the texts.
+**Approach:** One excerpt per document type at minimum, twelve to sixteen in all, per KTD8, plus four passages taken from `eval/synthetic/corpus_v1.jsonl` so R4's comparison with the existing gold has data. Modeled exemplars are marked `modeled` in the manifest and follow the style of folio-enrich's demo items. A worker has no network, so the orchestrator fetches real documents and hands the worker the texts.
 **Test scenarios:**
 - Every document file has a manifest row and every row has a file.
 - Every `real` row carries court or agency, identifier, URL, retrieval date, and filer.
@@ -245,29 +248,31 @@ Waits on: nothing.
 **Approach:** The prompt asks for three passes over one document (classes, properties, individuals), permits overlap explicitly, and requires rejected candidates with reasons. The harness validates offsets against the source text and rejects a reply whose quoted span does not match. Merge follows KTD6 and reports KTD7. The exporter writes the KTD2 payload and a fixture copied from one folio-enrich demo file pins the shape. Runs checkpoint per document so a stopped run resumes.
 **Test scenarios:**
 - Fake replies from two runners merge into agreements, single-source tags, and disagreements with mutual backups.
-- Covers AE3. An agreed tag's record names both sources.
+- Covers R7. An agreed tag's record names both sources.
 - A reply whose span text does not match its offsets is rejected and logged, and the run continues.
 - A reply naming a concept absent from the ontology snapshot is dropped and counted.
 - Overlapping and nested spans survive merge and export unchanged.
 - An exported file validates against the pinned folio-enrich fixture's structure for annotations, properties, and individuals.
 - A run stopped after three documents resumes at the fourth and produces the same output as an uninterrupted run.
 - Neither tagger's prompt contains the other's output.
+- Two class tags on one span with the same concept, one per model, merge to one record before export.
 **Verification:** A fake-runner end-to-end run produces job files that load in a local folio-enrich main view.
 
-### Group B: review in the main annotation view (folio-enrich, one pull request)
+### Group B1: class-layer review in the main annotation view (folio-enrich, one pull request: U6, U7)
 
-Waits on: nothing to start. Damien's review also needs U5's job files.
+Waits on: nothing to start. U7's verification needs U2's schema from Group A.
 
 #### U6. Review sets and near-miss reasons
 
-**Goal:** Damien opens an H0 document in the main view and sees every tag's near misses with reasons, in all three layers.
+**Goal:** Damien opens an H0 document in the main view as a persistent job and sees every class tag's near misses with reasons. All three layers render; property and individual near misses arrive with U12.
 **Requirements:** R12, R13, R5.
 **Files:** `frontend/index.html`, `backend/app/models/annotation.py`, `backend/app/api/routes/enrich.py`, `backend/app/services/demo_seed.py`, `backend/tests/` (new tests beside the existing route and seed tests), `backend/tests/browser/` (new spec beside `demo_tag_ui.cjs`).
-**Approach:** Review sets load from a directory beside `frontend/demos/` through the existing loader and seeding, listed under their own heading so demos stay unchanged. Concept records gain an optional reason and a per-source list; the tag popover shows each backup with its reason and which model chose it. Property and individual tags gain backups and a promote action that mirrors the existing class route. Swap, confirm, and reject each take one action (R13).
+**Approach:** Review sets follow KTD11 and appear under their own heading, so demos stay unchanged. Concept records gain an optional reason and a per-source list; the existing alternatives list in the tag popover shows each backup with its reason and which model chose it. Review sets show every tag regardless of the confidence threshold. Swap, confirm, and reject each take one action (R13).
 **Test scenarios:**
 - Covers AE1. A tag with a backup shows the backup's label and reason, and one action promotes it.
-- Covers AE6. Nested class and property tags on one phrase both open and both accept verdicts.
-- Promoting a property backup makes it primary and demotes the old primary to backup.
+- Covers AE6. Nested class and property tags on one phrase both render and both open.
+- A verdict made on a review set survives a page reload and a server restart.
+- A tag under 50% confidence is visible in a review set.
 - A job file with no reasons or sources loads exactly as today.
 - Existing demo files load and render unchanged.
 - A review set seeded at startup survives the periodic cleanup.
@@ -277,14 +282,32 @@ Waits on: nothing to start. Damien's review also needs U5's job files.
 
 **Goal:** A short review covers the riskiest tags, and verdicts leave as gold.
 **Requirements:** R20, R15.
-**Files:** `frontend/index.html`, `backend/app/api/routes/export.py`, `backend/tests/` (new tests), `backend/tests/browser/` (new spec).
-**Approach:** A review queue steps through tags in KTD6's order and shows progress as reviewed out of total. The export returns every tag with its final state, the reviewer's action, and the original panel record, in the U2 schema.
+**Files:** `frontend/index.html`, `backend/app/models/annotation.py`, `backend/app/api/routes/enrich.py`, a new review-export route beside `backend/app/api/routes/export.py`, `backend/tests/` (new tests), `backend/tests/browser/` (new spec).
+**Approach:** A review queue steps through tags by KTD6's review priority and shows progress as reviewed out of total. Tags gain a reviewer-verdict field (unreviewed, confirmed, rejected, swapped), because `confirmed` is already the pipeline's default state and cannot mean a human agreed. The existing export drops rejected tags, so a new route returns every tag with its verdict, final concept, and original panel record, in the U2 schema. The worker first checks whether the existing gold-session storage fits these verdicts and reuses it if so.
 **Test scenarios:**
 - The queue visits disagreements before single-source tags before agreements.
 - A confirmed, a rejected, and a swapped tag each export with the right final concept and action.
 - An unreviewed tag exports as unreviewed, never as confirmed.
 - Keyboard-only review completes one document.
 **Verification:** An exported file from a browser session validates against the U2 schema in folio-resolve.
+
+### Group B2: property and individual review (folio-enrich, one pull request: U12)
+
+Waits on: Group B1 merged.
+
+#### U12. Alternates and verdicts for property and individual tags
+
+**Goal:** Property and individual tags get the same review actions as class tags.
+**Requirements:** R13, R17, R5.
+**Files:** `backend/app/models/annotation.py`, `backend/app/api/routes/enrich.py`, `backend/app/api/routes/feedback.py`, `frontend/index.html`, `backend/tests/` (new tests), `backend/tests/browser/` (new spec).
+**Approach:** `PropertyAnnotation` and `Individual` gain an alternates list with reason and sources, a state, and the reviewer-verdict field. Reject, restore, promote, and feedback routes mirror the class routes. The popover for each layer shows alternates as the class popover does. Records without the new fields load as today.
+**Test scenarios:**
+- Covers AE6. The property on "Claim" shows its alternates and accepts a swap while the enclosing class tag is unchanged.
+- Promoting a property alternate makes it primary and keeps the old primary as an alternate.
+- Rejecting an individual and restoring it returns the original record.
+- Feedback on a property tag is stored and returned.
+- An existing demo job with no alternates renders and exports as before.
+**Verification:** A browser run with screenshots shows a property swap and an individual rejection, both present in the U7 export.
 
 ### Orchestrator-run steps
 
@@ -293,9 +316,9 @@ Waits on: nothing to start. Damien's review also needs U5's job files.
 **Goal:** Real job files for the H0 sample.
 **Requirements:** R4, R5.
 **Approach:** Run U4 with the headless-Claude runner and the Codex runner on quota. Canary one document per model first and read both outputs before the full run.
-**Verification:** Every document has both models' outputs, the merge report states agreement (KTD7), and each job file loads in the main view.
+**Verification:** Every document has both models' outputs, the merge report states agreement (KTD7), each job file loads in the main view, and a short report gives the R4 comparison with the existing gold on the four benchmark passages (AE2).
 
-#### U8. Check of Damien's verdicts
+#### U8. Check of Damien's verdicts (code ships in Group A; the orchestrator runs it live)
 
 **Goal:** The R21 list.
 **Requirements:** R21, R15.
@@ -308,19 +331,34 @@ Waits on: nothing to start. Damien's review also needs U5's job files.
 - An empty list produces a report that says so and no job file.
 **Verification:** Damien's answers re-export, and the adjudicated gold records which verdicts changed.
 
-### Group C: lane recall, H1 (folio-resolve, one pull request)
+#### Gold pull request (folio-resolve, data only)
 
-Waits on: Group A merged; adjudicated gold from U8.
+After Damien answers U8's list, the orchestrator commits the adjudicated gold, the KTD7 agreement figure, and the AE2 report under `eval/spanbench/h0/`, through the normal gate and leak check.
+
+### Group C: lane recall, H1 (folio-resolve, one pull request: U13, U9)
+
+Waits on: Group A and the gold pull request merged.
+
+#### U13. Sample growth
+
+**Goal:** Enough gold for H1 and H2 to report intervals.
+**Requirements:** R19, R15.
+**Files:** `eval/spanbench/v1/` (new documents and manifest), `tests/test_eval_spanbench_manifest.py`.
+**Approach:** Grow the sample to at least forty excerpts under U3's rules and run the panel. Tags both models agree on enter the gold marked `panel-agreed`; Damien reviews only disagreements and single-source tags. Reports state scores on human-reviewed gold and on panel-agreed gold separately.
+**Test scenarios:**
+- A panel-agreed tag is never labeled human-reviewed.
+- A document with unreviewed disagreements is excluded from scoring until reviewed.
+**Verification:** The manifest covers every R19 document type at least three times.
 
 #### U9. Candidate lanes and recall report
 
 **Goal:** The R6 table.
 **Requirements:** R6, R7, R8, R3.
 **Files:** `eval/folio_eval/lanes.py` (new), `eval/run_lane_recall.py` (new), `tests/test_eval_lanes.py` (new), `docs/benchmarks/lane-recall.md` (generated).
-**Approach:** Each lane returns candidates per layer with spans. The string lane wraps the library's span tagger and entity ruler. The embedding lane indexes concept cards. The proposer lane uses the U4 runner seam with two cheap models. The descent lane walks the tree through folio-python, choosing children at each level. The report gives recall at 50 per lane, per layer, and for every union, and names the smallest union within two points of the full union.
+**Approach:** Each lane returns candidates per layer with spans. The string lane wraps the library's span tagger and entity ruler, which index class labels only, and adds a property-label index so the property layer has candidates. The embedding lane indexes concept cards. The proposer lane uses the U4 runner seam with two cheap models. The descent lane walks the tree through folio-python, choosing children at each level. The report gives recall at 50 per lane, per layer, and for every union, against the adjudicated span gold, split by whether the gold concept has a definition. It names the smallest union within two points of the full union.
 **Test scenarios:**
 - A fixture where only the descent lane finds a concept credits descent alone.
-- A candidate from two lanes carries both names.
+- Covers AE3. A candidate from two lanes carries both names.
 - The union's recall is never below any member lane's.
 - A lane that returns nothing for a document yields zeros without error.
 **Verification:** Lane counts reconcile with a manual count on two documents.
@@ -334,7 +372,7 @@ Waits on: Group C merged; the Jev key stored.
 **Goal:** The R11 table across judges.
 **Requirements:** R9, R10, R11.
 **Files:** `eval/folio_eval/span_judge.py` (new), `eval/folio_eval/judges/` (new: `jev.py`, `laya.py`, `llm_yesno.py`), `eval/run_judge_bakeoff.py` (new), `tests/test_eval_span_judge.py` (new), `docs/benchmarks/judge-bakeoff.md` (generated).
-**Approach:** The contract takes a document, a span with its sentence and paragraph, the layer, and candidates with cards and lanes; it returns a probability per candidate and a no-match probability, and the ranked rejects become near misses. Every adapter's raw scores pass through a calibration fit on a held-out fold. The shortlist is the lane union with the gold concept injected. The Jev adapter reads its key from a mode-600 file outside the repo and runs under KTD9.
+**Approach:** The contract takes a document, a span with its sentence and paragraph, the layer, and candidates with cards and lanes; it returns a probability per candidate and a no-match probability, and the ranked rejects become near misses. Every adapter's raw scores pass through a calibration fit on a held-out fold. The shortlist is the lane union with the gold concept injected, and scores are against the adjudicated span gold; the existing passage-level gold applies only to the benchmark-derived passages, through U2's projection. The Jev adapter reads its key from a mode-600 file outside the repo and runs under KTD9.
 **Test scenarios:**
 - Covers AE5. A control passage above the fitted no-match threshold emits nothing.
 - A fake judge that inverts its scores produces a calibration error the report flags.
@@ -351,7 +389,7 @@ Waits on: Group D's judge contract.
 
 **Goal:** The R14 comparison against today's mapper.
 **Requirements:** R14.
-**Files:** `eval/folio_eval/map_arm.py` (new), `tests/test_eval_map_arm.py` (new), and folio-mapper's synthetic runner, extended only as its `--llm-on` lane was.
+**Files:** `eval/folio_eval/map_arm.py` (new), `tests/test_eval_map_arm.py` (new), `docs/benchmarks/mapping-arm.md` (generated), and folio-mapper's synthetic runner, extended only as its `--llm-on` lane was.
 **Approach:** Expand each source node into a short description from its path, siblings, and children; retrieve against concept cards; judge with the U10 contract returning a typed relation. A parent's accepted mapping narrows its children's candidates to that branch first.
 **Test scenarios:**
 - A leaf whose label is ambiguous alone maps correctly when its parent path is supplied.
@@ -363,7 +401,7 @@ Waits on: Group D's judge contract.
 
 ## Verification Contract
 
-- **folio-resolve gate, on the exact pushed commit:** `uv sync --frozen --extra dev`, then `env -u XDG_CACHE_HOME uv run --no-sync pytest -q`, `uv run --no-sync ruff check .`, and `uv run --no-sync mypy`. Report counts and exit status.
+- **folio-resolve gate, on the exact pushed commit:** `uv sync --frozen --extra dev --extra folio`, then `env -u XDG_CACHE_HOME uv run --no-sync pytest -q`, `uv run --no-sync ruff check .`, and `uv run --no-sync mypy`. Report counts and exit status.
 - **folio-enrich gate:** in `backend/`, `uv sync --frozen --extra dev`, the spaCy model install the repo's test instructions name, then `uv run --no-sync python -m pytest tests/ -q -p no:cacheprovider`, plus the browser specs under `backend/tests/browser/` with screenshots read by the orchestrator.
 - **Review receipt:** a recorded Codex review per pull request, as `CLAUDE.md` requires for folio-resolve.
 - **Leak check:** new committed files in folio-resolve pass `eval/run_leakcheck.py` on the home box before merge.
