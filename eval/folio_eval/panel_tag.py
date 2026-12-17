@@ -11,7 +11,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +35,7 @@ LOGGER = logging.getLogger(__name__)
 CHECKPOINT_VERSION = 1
 ENV = "/usr/bin/env"
 ConceptExists = Callable[[str, Layer], bool]
+NarrativeSources = Mapping[str, Sequence[tuple[int, int]]]
 
 
 class _Rejected(SpanRecord):
@@ -74,7 +75,12 @@ class PanelDocument(SpanRecord):
 
 
 def parse_panel_reply(
-    reply: RunnerReply, document: SpanDocument, source: str, concept_exists: ConceptExists
+    reply: RunnerReply,
+    document: SpanDocument,
+    source: str,
+    concept_exists: ConceptExists,
+    *,
+    narrative: Sequence[tuple[int, int]] | None = None,
 ) -> PanelReply:
     try:
         parsed = _Proposal.model_validate_json(reply.events)
@@ -89,6 +95,12 @@ def parse_panel_reply(
             or document.text[proposed.start : proposed.end] != proposed.text
         ):
             return PanelReply(error="span_text_mismatch")
+        if (
+            narrative is not None
+            and proposed.layer != "individual"
+            and not any(start <= proposed.start and proposed.end <= end for start, end in narrative)
+        ):
+            continue
         if not concept_exists(proposed.concept, proposed.layer):
             unknown += 1
             continue
@@ -143,6 +155,7 @@ def collect_panel(
     ontology_sha256: str,
     concept_exists: ConceptExists,
     model_identities: Mapping[str, str] | None = None,
+    narrative_sources: NarrativeSources | None = None,
 ) -> Iterator[PanelDocument]:
     if len(runners) != 2 or template.count("{document_json}") != 1:
         raise ValueError("require two runners and exactly one document placeholder")
@@ -156,7 +169,18 @@ def collect_panel(
         if document.document_id in seen:
             raise ValueError(f"duplicate document: {document.document_id}")
         seen.add(document.document_id)
+        narrative = (narrative_sources or {}).get(document.document_id)
         prompt = template.replace("{document_json}", document.model_dump_json())
+        if narrative is not None:
+            narrative = sorted(narrative)
+            if any(not 0 <= start < end <= len(document.text) for start, end in narrative):
+                raise ValueError(f"invalid narrative source offsets for {document.document_id}")
+            prompt += (
+                "\n\nFor class and property tags, the narrative scope overrides the full-text "
+                "directions above. Each class or property span must be wholly inside one of these "
+                f"half-open code-point ranges: {json.dumps(narrative)}. "
+                "Tag individuals across the full text. Keep all offsets relative to the full text."
+            )
         fingerprint = hashlib.sha256(
             json.dumps(
                 [CHECKPOINT_VERSION, prompt, ontology_sha256, identities],
@@ -185,7 +209,9 @@ def collect_panel(
                 except (ValueError, subprocess.SubprocessError, FileNotFoundError):
                     result = PanelReply(error="runner_failed")
                 else:
-                    result = parse_panel_reply(reply, document, source, concept_exists)
+                    result = parse_panel_reply(
+                        reply, document, source, concept_exists, narrative=narrative
+                    )
                 if result.error:
                     LOGGER.warning(
                         "panel reply rejected for %s (%s): %s",

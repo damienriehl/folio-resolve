@@ -13,6 +13,7 @@ from folio_eval.panel_merge import merge_panel
 from folio_eval.panel_tag import (
     LookupClaudeRunner,
     LookupCodexRunner,
+    NarrativeSources,
     collect_panel,
     lookup_workspace,
 )
@@ -36,12 +37,15 @@ def run_panel(
     output: Path,
     model_identities: dict[str, str],
     passage_gold: dict[str, set[str]],
+    narrative_sources: NarrativeSources | None = None,
 ) -> None:
     by_id = {doc.document_id: doc for doc in documents}
     if len(by_id) != len(documents):
         raise ValueError("duplicate document IDs")
     if passage_gold.keys() - by_id.keys():
         raise ValueError("unknown document IDs in passage gold")
+    if narrative_sources is not None and narrative_sources.keys() - by_id.keys():
+        raise ValueError("unknown document IDs in narrative sources")
     per_document: dict[str, object] = {}
     predictions: dict[str, list[SpanAnnotation]] = {source: [] for source in runners}
     merged_tags: list[SpanAnnotation] = []
@@ -69,6 +73,7 @@ def run_panel(
             ontology_sha256=digest,
             concept_exists=concept_exists,
             model_identities=model_identities,
+            narrative_sources=narrative_sources,
         ):
             document = by_id[collected.document_id]
             votes = {name: reply.tags for name, reply in collected.replies.items()}
@@ -134,6 +139,11 @@ def main() -> None:
     parser.add_argument("--ontology", type=Path, default=folio_cache_file())
     parser.add_argument("--prompt", type=Path, default=DEFAULT_TEMPLATE)
     parser.add_argument("--passage-gold", type=Path, help="Document IDs to benchmark concept sets")
+    parser.add_argument(
+        "--sources",
+        type=Path,
+        help="JSON mapping document IDs to narrative [start, end] code-point ranges for classes and properties",
+    )
     parser.add_argument("--claude-model", required=True)
     parser.add_argument("--codex-model", required=True)
     args = parser.parse_args()
@@ -142,6 +152,13 @@ def main() -> None:
         TypeAdapter(dict[str, set[str]]).validate_json(args.passage_gold.read_bytes())
         if args.passage_gold
         else {}
+    )
+    sources = (
+        TypeAdapter(dict[str, list[tuple[int, int]]]).validate_json(
+            args.sources.read_bytes(), strict=True
+        )
+        if args.sources
+        else None
     )
     run_panel(
         documents,
@@ -154,6 +171,7 @@ def main() -> None:
         output=args.output,
         model_identities={"claude": args.claude_model, "codex": args.codex_model},
         passage_gold=gold,
+        narrative_sources=sources,
     )
 
 

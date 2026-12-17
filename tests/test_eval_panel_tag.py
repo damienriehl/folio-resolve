@@ -376,3 +376,66 @@ else:
         assert json.loads(runners[provider]("tag doc-1", cwd).events) == {"tags": []}
         assert output.resolve() not in cwd.parents
     assert prior.read_text() == "earlier panel reply"
+
+
+def test_billing_sources_scope_classes_and_properties_to_narrative(
+    ontology_file, tmp_path, monkeypatch
+):
+    import sys
+
+    import run_panel_tag
+
+    root = "https://folio.openlegalstandard.org/"
+    votes = (
+        [
+            {**TAG, "start": 0, "end": 4, "text": "Plea", "concept": root + "Rplea", "layer": layer}
+            for layer in ("class", "individual")
+        ]
+        + [
+            {
+                **TAG,
+                "start": start,
+                "end": start + 8,
+                "text": "asserted",
+                "concept": root + "Rasserted",
+                "layer": "property",
+            }
+            for start in (5, 14)
+        ]
+        + [{**TAG, "start": 23, "end": 28, "concept": root + "Rclaim"}]
+    )
+    runners = {"a": FakeRunner(votes), "b": FakeRunner(votes)}
+    monkeypatch.setattr(run_panel_tag, "LookupClaudeRunner", lambda _: runners["a"])
+    monkeypatch.setattr(run_panel_tag, "LookupCodexRunner", lambda _: runners["b"])
+    documents = tmp_path / "documents.json"
+    documents.write_text(json.dumps([document(text="Plea asserted\nasserted Claim").model_dump()]))
+    sources = tmp_path / "sources.json"
+    sources.write_text(json.dumps({"doc-0": [[14, 28]]}))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_panel_tag",
+            "--documents",
+            str(documents),
+            "--ontology",
+            str(ontology_file),
+            "--output",
+            str(tmp_path / "out"),
+            "--claude-model",
+            "fake",
+            "--codex-model",
+            "fake",
+            "--sources",
+            str(sources),
+        ],
+    )
+    run_panel_tag.main()
+    for runner in runners.values():
+        assert "narrative" in runner.prompts[0] and "14" in runner.prompts[0]
+        assert "individual" in runner.prompts[0]
+    (path,) = (tmp_path / "out" / "jobs").glob("*.json")
+    result = json.loads(path.read_text())["cache"]["job"]["result"]
+    assert [row["span"]["start"] for row in result["annotations"]] == [23]
+    assert [row["span"]["start"] for row in result["properties"]] == [14]
+    assert [row["span"]["start"] for row in result["individuals"]] == [0]
