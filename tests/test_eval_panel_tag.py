@@ -1,6 +1,8 @@
 import json
 import random
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -552,11 +554,24 @@ def test_cli_inline_is_tool_free_and_restricts_tags_and_rejections(
         ("claude", json.dumps({"is_error": [], "result": '{"tags":[]}'})),
         ("claude", json.dumps({"is_error": None, "result": '{"tags":[]}'})),
         ("claude", json.dumps({"is_error": 0, "result": '{"tags":[]}'})),
+        (
+            "codex",
+            '{"type":"turn.started"}\n'
+            '{"type":"item.completed","item":{"type":"agent_message","text":"{\\"tags\\":[]}"}}\n'
+            '{"type":"turn.failed"}\n{"type":"turn.started"}\n{"type":"turn.completed"}',
+        ),
+        (
+            "codex",
+            '{"type":"turn.started"}\n'
+            '{"type":"item.completed","item":{"type":"agent_message","text":"{\\"tags\\":[]}"}}\n'
+            '{"type":"turn.completed"}\n{"type":"turn.started"}\n{"type":"turn.completed"}',
+        ),
     ],
     ids=[
         "null-event", "null-item", "non-string-answer", "non-object-response",
         "codex-decoder-recursion", "claude-decoder-recursion", "list-error-flag",
-        "null-error-flag", "numeric-error-flag",
+        "null-error-flag", "numeric-error-flag", "failed-turn-stale-answer",
+        "completed-turn-stale-answer",
     ],
 )
 def test_malformed_provider_envelope_is_retryable(tmp_path, monkeypatch, provider, malformed):
@@ -699,9 +714,13 @@ def test_job_replacement_failure_preserves_current_job(tmp_path, monkeypatch, fa
     prior_bytes = prior.read_bytes()
     observed = []
 
+    original_write = panel._atomic_write
+
     def fail_write(path, payload):
-        observed.append(prior.exists())
-        raise OSError("injected replacement failure")
+        if path.parent == prior.parent:
+            observed.append(prior.exists())
+            raise OSError("injected replacement failure")
+        original_write(path, payload)
 
     original_replace = Path.replace
 
@@ -734,6 +753,106 @@ def test_job_replacement_failure_preserves_current_job(tmp_path, monkeypatch, fa
     panel._publish_job(tmp_path, "doc-0", job("replacement"))
     assert list(prior.parent.iterdir()) == [new]
     assert (tmp_path / "superseded" / prior.name).read_bytes() == prior_bytes
+
+
+def test_failed_first_job_sync_leaves_no_visible_job(tmp_path, monkeypatch):
+    import run_panel_tag as panel
+
+    jobs = tmp_path / "jobs"
+    sync_directory = panel.fsync_directory
+
+    def fail_sync(path):
+        if path == jobs and (jobs / "first.json").exists():
+            raise OSError("injected first publication sync failure")
+        sync_directory(path)
+
+    job = {"cache": {"jobId": "first", "job": {"result": {"metadata": {"document_id": "doc-0"}}}}}
+    monkeypatch.setattr(panel, "fsync_directory", fail_sync)
+    with pytest.raises(OSError, match="injected first publication sync failure"):
+        panel._publish_job(tmp_path, "doc-0", job)
+    assert not list(jobs.glob("*.json"))
+
+
+@pytest.mark.parametrize(
+    ("has_prior", "damage", "finish"),
+    [(True, "", True), (True, "invalid", False), (True, "missing", False), (False, "", True)],
+    ids=["finish-replacement", "restore-on-invalid-stage", "restore-on-missing-stage", "finish-first"],
+)
+def test_panel_startup_recovers_interrupted_publication(
+    ontology_file, tmp_path, has_prior, damage, finish,
+):
+    from folio_eval.enrich_job_export import enrich_job
+    from run_panel_tag import _publish_job, run_panel
+
+    doc = document()
+    jobs = tmp_path / "jobs"
+    archive = tmp_path / "superseded"
+
+    def job(review_set):
+        return enrich_job(
+            doc, [], lambda _: pytest.fail("unexpected concept lookup"),
+            ontology_sha256=HASH, is_class=lambda _: True, review_set=review_set,
+        )
+
+    prior, replacement = job("prior"), job("replacement")
+    prior_name = f"{prior['cache']['jobId']}.json"
+    new_name = f"{replacement['cache']['jobId']}.json"
+    if has_prior:
+        _publish_job(tmp_path, doc.document_id, prior)
+    candidate = tmp_path / "candidate.json"
+    candidate.write_text(json.dumps(replacement))
+    interrupted = subprocess.run(
+        [
+            sys.executable, "-c",
+            """
+import json
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, "eval")
+from run_panel_tag import _publish_job
+
+directory, name, damage = sys.argv[1:]
+output = Path(directory)
+job = json.loads((output / "candidate.json").read_text())
+replace = Path.replace
+
+def interrupt(path, destination):
+    if destination == output / "jobs" / name:
+        if damage == "invalid":
+            payload = json.loads(path.read_text())
+            payload["cache"]["job"]["status"] = "truncated"
+            path.write_text(json.dumps(payload))
+        if damage == "missing":
+            path.unlink()
+        os._exit(73)
+    return replace(path, destination)
+
+Path.replace = interrupt
+_publish_job(output, "doc-0", job)
+""",
+            str(tmp_path), new_name, damage,
+        ],
+        check=False,
+    )
+    assert interrupted.returncode == 73
+    assert not list(jobs.glob("*.json"))
+    assert (archive / prior_name).exists() == has_prior
+
+    def restart():
+        run_panel(
+            [], dict.fromkeys(("a", "b"), FakeRunner(stop_after=0)),
+            ontology=ontology_file, template=TEMPLATE, output=tmp_path,
+            model_identities={"a": "fake", "b": "fake"}, passage_gold={},
+        )
+
+    for _ in range(2):
+        restart()
+        (current,) = jobs.glob("*.json")
+        assert current.name == (new_name if finish else prior_name)
+        assert json.loads(current.read_bytes()) == (replacement if finish else prior)
+        assert (archive / prior_name).exists() == (has_prior and finish)
 
 
 @pytest.mark.parametrize("old_version", [None, 0], ids=["unversioned", "older"])

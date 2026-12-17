@@ -1,9 +1,20 @@
+import hashlib
 import json
+import sys
+from pathlib import Path
+from uuid import NAMESPACE_URL, uuid5
 
 import pytest
 from folio_eval.concept_card import ConceptCard
+from folio_eval.enrich_job_export import enrich_job, job_content_id
+from folio_eval.panel_tag import PLACEMENT_VERSION
 from folio_eval.span_schema import LineageStep, RejectedCandidate, SpanAnnotation, SpanDocument
-from folio_eval.verdict_check import VerdictQuestion, check_verdicts, publish_verdict_check
+from folio_eval.verdict_check import (
+    VerdictQuestion,
+    check_verdicts,
+    publish_verdict_check,
+    review_export_annotations,
+)
 from folio_eval.verifier_collect import RunnerReply
 
 DOC = SpanDocument(
@@ -265,6 +276,128 @@ def test_native_review_exports_load_both_current_and_superseded_jobs(tmp_path):
         review_export_annotations(partial_export, jobs, documents, HASH)
 
 
+def native_export(document, job):
+    job_id = job["cache"]["jobId"]
+    return {
+        "job_id": job_id,
+        "document_id": document.document_id,
+        "tags": [
+            {
+                "job_id": job_id,
+                "document_id": document.document_id,
+                "tag_id": row["id"],
+                "span": row["span"],
+                "layer": "class",
+                "final_concept_iri": row["concepts"][0]["folio_iri"],
+                "reviewer_verdict": "confirmed",
+            }
+            for row in job["cache"]["job"]["result"]["annotations"]
+        ],
+    }
+
+
+@pytest.mark.parametrize(("version", "start"), [(None, 7), (0, 14)])
+@pytest.mark.parametrize("import_dir", ["jobs", "superseded"])
+def test_stale_archived_placement_cannot_reenter_verdict_check(tmp_path, version, start, import_dir):
+    doc = DOC.model_copy(update={"text": "counterclaim; claim"})
+    stale = enrich_job(
+        doc, [tag(start=start, end=start + 5)], card, ontology_sha256=HASH, is_class=lambda _: True,
+    )
+    metadata = stale["cache"]["job"]["result"]["metadata"]
+    if version is None:
+        metadata.pop("placement_version", None)
+    else:
+        metadata["placement_version"] = version
+    cache = stale["cache"]
+    saved = cache["job"]
+    saved.pop("id")
+    cache["jobId"] = saved["id"] = job_content_id(saved)
+    export = native_export(doc, stale)
+    archived = tmp_path / "superseded"
+    archived.mkdir()
+    stale_path = archived / f"{export['job_id']}.json"
+    stale_path.write_text(json.dumps(stale))
+    jobs = tmp_path / "jobs"
+    jobs.mkdir()
+    fresh = enrich_job(
+        doc,
+        [tag(start=14, end=19).model_copy(update={"sources": ("second",)})],
+        card,
+        ontology_sha256=HASH,
+        is_class=lambda _: True,
+    )
+    fresh_export = native_export(doc, fresh)
+    (jobs / f"{fresh_export['job_id']}.json").write_text(json.dumps(fresh))
+    documents = {doc.document_id: doc}
+
+    with pytest.raises(ValueError, match=rf"{export['job_id']}.*--relocate.*re-export"):
+        review_export_annotations(export, tmp_path / import_dir, documents, HASH)
+    (loaded,) = review_export_annotations(fresh_export, tmp_path / import_dir, documents, HASH)
+    assert loaded.sources == ("second",)
+    assert json.loads(stale_path.read_text()) == stale
+
+
+def test_review_export_started_in_archive_finds_job_moved_during_lookup(tmp_path, monkeypatch):
+    job = enrich_job(DOC, [tag()], card, ontology_sha256=HASH, is_class=lambda _: True)
+    export = native_export(DOC, job)
+    jobs, archived = tmp_path / "jobs", tmp_path / "superseded"
+    jobs.mkdir()
+    archived.mkdir()
+    current = jobs / f"{export['job_id']}.json"
+    destination = archived / current.name
+    current.write_text(json.dumps(job))
+
+    read_bytes = Path.read_bytes
+
+    def read_while_archiving(path):
+        if path == current:
+            current.replace(destination)
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_while_archiving)
+    (annotation,) = review_export_annotations(export, archived, {DOC.document_id: DOC}, HASH)
+    assert annotation == tag(final="claim")
+    assert destination.is_file()
+
+
+def test_verdict_check_cli_refuses_unbound_annotation_export(tmp_path, monkeypatch, capsys):
+    import run_verdict_check as cli
+
+    documents = tmp_path / "documents.json"
+    documents.write_text(json.dumps([DOC.model_dump(mode="json")]))
+    verdicts = tmp_path / "unbound-verdicts.json"
+    verdicts.write_text(json.dumps([tag().model_dump(mode="json")]))
+    ontology_file = tmp_path / "ontology.owl"
+    ontology_file.touch()
+    output = tmp_path / "output"
+    monkeypatch.setattr(cli, "load_snapshot", lambda _: (None, HASH))
+    monkeypatch.setattr(sys, "argv", [
+        "run_verdict_check", "--documents", str(documents), "--verdicts", str(verdicts),
+        "--panel-jobs", str(tmp_path / "jobs"), "--ontology", str(ontology_file),
+        "--output", str(output), "--runner", "codex", "--model", "fake",
+    ])
+    monkeypatch.setattr(
+        cli, "check_verdicts", lambda *args, **kwargs: pytest.fail("unbound verdicts reached checking"),
+    )
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+    assert error.value.code == 2
+    message = capsys.readouterr().err
+    assert all(part in message for part in (verdicts.name, "--relocate", "re-export"))
+    assert not output.exists()
+
+
+def test_independent_questions_keep_job_id_when_provider_reverses_order(tmp_path):
+    questions = [
+        {"kind": "definition_conflict", "ids": ["v1"], "reason": "Check the first claim."},
+        {"kind": "definition_conflict", "ids": ["v2"], "reason": "Check the second claim."},
+    ]
+    tags = [tag(), tag(start=15, end=20)]
+    first = publish(tags, FakeRunner(questions), tmp_path / "first")
+    reversed_report = publish(tags, FakeRunner(questions[::-1]), tmp_path / "reversed")
+    assert first["job_ids"] == reversed_report["job_ids"]
+
+
 def test_questioned_verdict_metadata_is_included_in_job_id(tmp_path):
     def publish_question(final, output):
         original = tag(final=final)
@@ -277,6 +410,11 @@ def test_questioned_verdict_metadata_is_included_in_job_id(tmp_path):
         assert cache["jobId"] == cache["job"]["id"] == job_id
         result = cache["job"]["result"]
         assert result["metadata"]["questioned_verdicts"][0]["final_concept"] == final
+        assert result["metadata"]["verdict_review_keys"]
+        body = {key: value for key, value in cache["job"].items() if key != "id"}
+        digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+        assert job_id == str(uuid5(NAMESPACE_URL, f"folio/spanbench/{json.dumps(digest)}"))
+        assert result["metadata"]["placement_version"] == PLACEMENT_VERSION
         return job_id, result["annotations"]
 
     omitted_id, omitted_annotations = publish_question(None, tmp_path / "omitted")

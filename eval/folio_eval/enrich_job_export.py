@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
-from collections.abc import Callable, Iterable, Mapping
+import os
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from functools import cache
 from itertools import accumulate
+from pathlib import Path
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 from .concept_card import ConceptCard
 from .panel_merge import PRIORITY
+from .panel_tag import PLACEMENT_VERSION
 from .span_schema import SpanAnnotation, SpanDocument, SpanKey
 
 ENRICH_REVISION = "0b87d1a2af8be0920c85e6d3f5afae53fa4d0dbb"
@@ -21,6 +26,31 @@ EXPORT_TIMESTAMP = "2026-12-17T00:00:00Z"
 
 def _id(key: object) -> str:
     return str(uuid5(NAMESPACE_URL, "folio/spanbench/" + json.dumps(key, ensure_ascii=False)))
+
+
+def job_content_id(body: Mapping[str, Any]) -> str:
+    """Identify the complete job body before the ID is added."""
+    return _id(hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest())
+
+
+def require_current_placement_version(job_id: str, metadata: Mapping[str, object]) -> None:
+    version = metadata.get("placement_version")
+    if type(version) is not int or version != PLACEMENT_VERSION:
+        raise ValueError(
+            f"Job {job_id} requires placement_version {PLACEMENT_VERSION} (found {version!r}). "
+            "Rerun the original panel with --relocate and re-export the review."
+        )
+
+
+@contextmanager
+def panel_job_lock(output: Path, *, shared: bool = False) -> Iterator[None]:
+    """Lock the common parent of the current and superseded job directories."""
+    descriptor = os.open(output, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
 
 
 def enrich_tag_id(review_set: str, key: SpanKey) -> str:
@@ -210,12 +240,12 @@ def enrich_job(
                 "ontology_sha256": ontology_sha256,
                 "enrich_revision": ENRICH_REVISION,
                 "span_offset_unit": "utf16",
+                "placement_version": PLACEMENT_VERSION,
                 "span_annotations": [tag.model_dump(mode="json") for tag in ordered],
             },
         },
     }
-    digest = hashlib.sha256(json.dumps(job, sort_keys=True).encode()).hexdigest()
-    job_id = _id(digest)
+    job_id = job_content_id(job)
     return {
         "cache": {
             "jobId": job_id,

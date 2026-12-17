@@ -28,7 +28,7 @@ def main() -> None:
         type=Path,
         nargs="+",
         required=True,
-        help="Folio-enrich review exports or SpanAnnotation JSON arrays",
+        help="Folio-enrich review exports bound to original panel jobs",
     )
     parser.add_argument(
         "--panel-jobs", type=Path, help="Original panel jobs for native review exports"
@@ -51,15 +51,16 @@ def main() -> None:
         graph, digest = load_snapshot(cwd / "FOLIO.owl")
         lookup = partial(concept_card, graph)
         verdicts: list[SpanAnnotation] = []
-        annotations = TypeAdapter(list[SpanAnnotation])
         for path in args.verdicts:
             payload = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(payload, list):
-                verdicts.extend(annotations.validate_python(payload))
-            elif args.panel_jobs:
-                verdicts.extend(review_export_annotations(payload, args.panel_jobs, by_id, digest))
-            else:
+                parser.error(
+                    f"{path} has no original job ID to verify placements. "
+                    "Rerun the original panel with --relocate and re-export a native review."
+                )
+            if args.panel_jobs is None:
                 parser.error("supply --panel-jobs for native folio-enrich review exports")
+            verdicts.extend(review_export_annotations(payload, args.panel_jobs, by_id, digest))
 
         def is_class(iri: str) -> bool:
             node = graph[iri]

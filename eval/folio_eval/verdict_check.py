@@ -16,7 +16,13 @@ from uuid import UUID
 from pydantic import BaseModel, TypeAdapter
 
 from .concept_card import ConceptCard
-from .enrich_job_export import enrich_job, enrich_tag_id, utf16_offsets
+from .enrich_job_export import (
+    enrich_job,
+    enrich_tag_id,
+    panel_job_lock,
+    require_current_placement_version,
+    utf16_offsets,
+)
 from .span_schema import (
     Layer,
     Nonempty,
@@ -66,6 +72,17 @@ class _ReviewExport(BaseModel):
     tags: list[_ExportTag]
 
 
+def _read_panel_job(panel_jobs: Path, filename: str) -> bytes:
+    if panel_jobs.name not in {"jobs", "superseded"}:
+        return (panel_jobs / filename).read_bytes()
+    output = panel_jobs.parent
+    with panel_job_lock(output, shared=True):
+        try:
+            return (output / "jobs" / filename).read_bytes()
+        except FileNotFoundError:
+            return (output / "superseded" / filename).read_bytes()
+
+
 def review_export_annotations(
     payload: object,
     panel_jobs: Path,
@@ -74,17 +91,10 @@ def review_export_annotations(
 ) -> list[SpanAnnotation]:
     """Bind a folio-enrich review export to its original panel job and document."""
     export = _ReviewExport.model_validate(payload)
+    job = json.loads(_read_panel_job(panel_jobs, f"{export.job_id}.json"))["cache"]["job"]
+    metadata = job["result"].get("metadata", {})
+    require_current_placement_version(str(export.job_id), metadata)
     document = documents[export.document_id]
-    filename = f"{export.job_id}.json"
-    try:
-        job_bytes = (panel_jobs / filename).read_bytes()
-    except FileNotFoundError:
-        sibling = {"jobs": "superseded", "superseded": "jobs"}.get(panel_jobs.name)
-        if sibling is None:
-            raise
-        job_bytes = (panel_jobs.with_name(sibling) / filename).read_bytes()
-    job = json.loads(job_bytes)["cache"]["job"]
-    metadata = job["result"]["metadata"]
     if (
         job["id"] != str(export.job_id)
         or metadata["document_id"] != document.document_id
@@ -394,7 +404,9 @@ def publish_verdict_check(
             review_set=f"Verdict check · {document.document_id}",
             review_reasons=review_reasons,
             additional_metadata={
-                "questioned_verdicts": [tag.model_dump(mode="json") for tag in originals.values()],
+                "questioned_verdicts": [
+                    originals[key].model_dump(mode="json") for key in sorted(originals)
+                ],
                 "verdict_review_keys": review_keys,
             },
         )

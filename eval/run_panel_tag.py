@@ -8,11 +8,15 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from functools import partial
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any
 
 from folio_eval.concept_card import concept_card
-from folio_eval.enrich_job_export import enrich_job
+from folio_eval.enrich_job_export import (
+    enrich_job,
+    job_content_id,
+    panel_job_lock,
+    require_current_placement_version,
+)
 from folio_eval.lookup_labels import ExactLabelLookup
 from folio_eval.panel_merge import merge_panel
 from folio_eval.panel_tag import (
@@ -35,48 +39,118 @@ from folio_eval.verifier_collect import Runner
 from pydantic import TypeAdapter
 
 DEFAULT_TEMPLATE = Path(__file__).parent / "spanbench/h0/prompt_template_v2.md"
+PUBLICATION_RECORD = ".job-publication.json"
+STAGED_JOB = ".staged-job.tmp"
+
+
+def _valid_staged_job(staged: Path, job_id: str, document_id: str) -> bool:
+    try:
+        cache = json.loads(staged.read_bytes())["cache"]
+        job = cache["job"]
+        metadata = job["result"]["metadata"]
+        if metadata["document_id"] != document_id:
+            return False
+        require_current_placement_version(job_id, metadata)
+        body = {key: value for key, value in job.items() if key != "id"}
+        return bool(
+            cache["jobId"] == job["id"] == job_id == job_content_id(body)
+            and cache["normalizedText"] == job["result"]["canonical_text"]["full_text"]
+        )
+    except (FileNotFoundError, KeyError, RecursionError, TypeError, ValueError):
+        return False
+
+
+def _rollback_publication(current: Path, predecessors: Sequence[str], *, had_current: bool) -> None:
+    jobs = current.parent
+    archive = jobs.parent / "superseded"
+    (jobs / STAGED_JOB).unlink(missing_ok=True)
+    if not had_current:
+        current.unlink(missing_ok=True)
+    for name in predecessors:
+        original, archived = jobs / name, archive / name
+        if not original.exists() and archived.exists():
+            archived.replace(original)
+    fsync_directory(jobs)
+    if predecessors:
+        fsync_directory(archive)
+    (jobs.parent / PUBLICATION_RECORD).unlink(missing_ok=True)
+
+
+def _recover_publication(output: Path) -> None:
+    """Resolve an interrupted publication while holding the publication lock."""
+    record = output / PUBLICATION_RECORD
+    try:
+        pending = json.loads(record.read_bytes())
+    except FileNotFoundError:
+        return
+    jobs, archive = output / "jobs", output / "superseded"
+    predecessors = pending["predecessors"]
+    current = jobs / pending["replacement"]
+    staged = jobs / STAGED_JOB
+    if current.exists():
+        # The switch reached the replacement rename before interruption.
+        staged.unlink(missing_ok=True)
+        fsync_directory(jobs)
+        record.unlink()
+    elif not any((jobs / name).exists() for name in predecessors) and _valid_staged_job(
+        staged, current.stem, pending["document_id"]
+    ):
+        try:
+            if predecessors:
+                fsync_directory(archive)
+            staged.replace(current)
+            fsync_directory(jobs)
+            record.unlink()
+        except BaseException:
+            _rollback_publication(current, predecessors, had_current=False)
+            raise
+    else:
+        _rollback_publication(current, predecessors, had_current=False)
 
 
 def _publish_job(output: Path, document_id: str, job: dict[str, Any]) -> None:
-    """Stage a replacement, archive prior jobs, then publish atomically."""
-    jobs = output / "jobs"
-    superseded = output / "superseded"
-    current = jobs / f'{job["cache"]["jobId"]}.json'
-    jobs.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix=".pending-", dir=jobs) as staging:
-        replacement = Path(staging) / current.name
-        _atomic_write(replacement, job)
+    """Record the switch, stage the job durably, then archive and publish it."""
+    output.mkdir(parents=True, exist_ok=True)
+    with panel_job_lock(output):
+        _recover_publication(output)
+        jobs, archive = output / "jobs", output / "superseded"
+        jobs.mkdir(exist_ok=True)
+        current = jobs / f'{job["cache"]["jobId"]}.json'
+        staged = jobs / STAGED_JOB
+        record = output / PUBLICATION_RECORD
+        predecessors = []
+        for path in sorted(jobs.glob("*.json")):
+            if path == current:
+                continue
+            metadata = json.loads(path.read_bytes())["cache"]["job"]["result"]["metadata"]
+            if metadata["document_id"] == document_id:
+                predecessors.append(path.name)
         had_current = current.exists()
-        published = False
-        archived: list[tuple[Path, Path]] = []
+        if had_current and not predecessors:
+            return
+        if predecessors:
+            archive.mkdir(exist_ok=True)
         try:
-            for path in jobs.glob("*.json"):
-                if path == current:
-                    continue
-                try:
-                    previous = json.loads(path.read_bytes())
-                except FileNotFoundError:
-                    # A concurrent run can archive a different document's job.
-                    continue
-                if previous["cache"]["job"]["result"]["metadata"]["document_id"] == document_id:
-                    superseded.mkdir(exist_ok=True)
-                    destination = superseded / path.name
-                    path.replace(destination)
-                    archived.append((path, destination))
-            if archived:
-                fsync_directory(superseded)
-                fsync_directory(output)
-            replacement.replace(current)
-            published = True
+            _atomic_write(
+                record,
+                {
+                    "replacement": current.name,
+                    "document_id": document_id,
+                    "predecessors": predecessors,
+                },
+            )
+            if not had_current:
+                _atomic_write(staged, job)
+            for name in predecessors:
+                (jobs / name).replace(archive / name)
+            if predecessors:
+                fsync_directory(archive)
+            if not had_current:
+                staged.replace(current)
             fsync_directory(jobs)
+            record.unlink()
         except BaseException:
-            for original, destination in reversed(archived):
-                destination.replace(original)
-            if archived:
-                if published and not had_current:
-                    current.unlink()
-                fsync_directory(jobs)
-                fsync_directory(superseded)
+            _rollback_publication(current, predecessors, had_current=had_current)
             raise
 
 
@@ -103,6 +177,9 @@ def run_panel(
     configured_modes = lookup_modes or {}
     if configured_modes.keys() - runners.keys():
         raise ValueError("lookup modes must match runner names")
+    if output.is_dir():
+        with panel_job_lock(output):
+            _recover_publication(output)
     modes = {source: configured_modes.get(source, "mcp") for source in runners}
     inline_sources = {source for source, mode in modes.items() if mode == "inline"}
     residual_risks = []
