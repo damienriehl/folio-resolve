@@ -807,12 +807,14 @@ def test_failed_first_job_sync_leaves_no_visible_job(tmp_path, monkeypatch):
         (False, "after-rename", False), (True, "after-rename", False),
         (True, "preexisting", False),
         (False, "legacy-after-rename", False),
+        (True, "legacy-after-rename", True),
     ],
     ids=[
         "finish-replacement", "restore-on-invalid-stage", "restore-on-missing-stage", "finish-first",
         "restore-first-on-recovery-sync-failure", "restore-prior-on-recovery-sync-failure",
         "keep-preexisting-replacement-on-recovery-sync-failure",
         "remove-legacy-first-replacement-on-recovery-sync-failure",
+        "retry-legacy-replacement-on-recovery-sync-failure",
     ],
 )
 def test_panel_startup_recovers_interrupted_publication(
@@ -924,21 +926,29 @@ panel._publish_job(output, "doc-0", job)
             fault.setattr(panel, "fsync_directory", fail_sync)
             with pytest.raises(OSError, match="injected recovery sync failure"):
                 restart()
-        assert {path.name for path in jobs.glob("*.json")} == (
-            ({prior_name} if has_prior else set()) | ({new_name} if damage == "preexisting" else set())
-        )
-        if has_prior:
-            assert json.loads((jobs / prior_name).read_bytes()) == prior
-        if damage == "preexisting":
+        if has_prior and damage == "legacy-after-rename":
+            assert {path.name for path in jobs.glob("*.json")} == {new_name}
             assert json.loads((jobs / new_name).read_bytes()) == replacement
-        assert not (archive / prior_name).exists()
-        assert not (tmp_path / panel.PUBLICATION_RECORD).exists()
-        assert not (jobs / panel.STAGED_JOB).exists()
-        panel._publish_job(tmp_path, doc.document_id, replacement)
+            assert json.loads((archive / prior_name).read_bytes()) == prior
+            assert (tmp_path / panel.PUBLICATION_RECORD).is_file()
+        else:
+            assert {path.name for path in jobs.glob("*.json")} == (
+                ({prior_name} if has_prior else set())
+                | ({new_name} if damage == "preexisting" else set())
+            )
+            if has_prior:
+                assert json.loads((jobs / prior_name).read_bytes()) == prior
+            if damage == "preexisting":
+                assert json.loads((jobs / new_name).read_bytes()) == replacement
+            assert not (archive / prior_name).exists()
+            assert not (tmp_path / panel.PUBLICATION_RECORD).exists()
+            assert not (jobs / panel.STAGED_JOB).exists()
+            panel._publish_job(tmp_path, doc.document_id, replacement)
         finish = True
 
     for _ in range(2):
         restart()
+        assert not (tmp_path / panel.PUBLICATION_RECORD).exists()
         (current,) = jobs.glob("*.json")
         assert current.name == (new_name if finish else prior_name)
         assert json.loads(current.read_bytes()) == (replacement if finish else prior)

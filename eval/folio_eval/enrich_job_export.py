@@ -53,8 +53,30 @@ def panel_job_lock(output: Path, *, shared: bool = False) -> Iterator[None]:
         os.close(descriptor)
 
 
-def enrich_tag_id(review_set: str, key: SpanKey) -> str:
-    return _id((review_set, key))
+def enrich_tag_id(review_set: str, key: SpanKey, namespace: str | None = None) -> str:
+    if namespace is None:
+        return _id((review_set, key))  # Historical jobs used only the review set and span key.
+    return _id((namespace, key))
+
+
+def parse_job_cache(raw: bytes, filename: str | Path) -> dict[str, Any]:
+    """Validate the object envelopes shared by panel job readers."""
+    try:
+        payload = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"{filename}: invalid panel job JSON ({exc})") from exc
+    if not isinstance(payload, dict):
+        raise ValueError(f"{filename}: panel job file must contain an object")
+    cache = payload.get("cache")
+    if not isinstance(cache, dict):
+        raise ValueError(f"{filename}: panel job cache must be an object")
+    parent = cache
+    for field in ("job", "result", "metadata"):
+        child = parent.get(field)
+        if not isinstance(child, dict):
+            raise ValueError(f"{filename}: panel job {field} must be an object")
+        parent = child
+    return cache
 
 
 def utf16_offsets(text: str) -> tuple[int, ...]:
@@ -245,6 +267,21 @@ def enrich_job(
             },
         },
     }
+    # The provisional IDs are stable placeholders, including in individual links.
+    # Hash the rendered job (including placement metadata) before assigning final IDs,
+    # then hash again to bind the job ID to the completed payload.
+    namespace = job_content_id(job)
+    ids = {
+        enrich_tag_id(review_set, tag.key): enrich_tag_id(review_set, tag.key, namespace)
+        for tag in ordered
+    }
+    for row in (*annotations, *properties, *individuals):
+        row["id"] = ids[str(row["id"])]
+    for individual in job["result"]["individuals"]:
+        for link in individual["class_links"]:
+            if link["annotation_id"] is not None:
+                link["annotation_id"] = ids[link["annotation_id"]]
+    job["result"]["metadata"]["tag_id_namespace"] = namespace
     job_id = job_content_id(job)
     return {
         "cache": {

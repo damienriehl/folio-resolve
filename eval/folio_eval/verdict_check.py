@@ -21,6 +21,7 @@ from .enrich_job_export import (
     enrich_tag_id,
     job_content_id,
     panel_job_lock,
+    parse_job_cache,
     require_current_placement_version,
     utf16_offsets,
 )
@@ -129,14 +130,11 @@ def _effective_verdict(
     if supplied.primary != expected.primary or Counter(supplied.backups) != Counter(expected.backups):
         raise ValueError(f"original_record does not match original panel tag {row.tag_id}")
 
-    allowed = (expected.primary,) if row.reviewer_verdict == "rejected" else (
-        expected.primary, *expected.backups,
-    )
     final = row.final_concept_iri
     if not any(
         final == candidate.folio_iri
         and (row.final_concept_label is None or row.final_concept_label == candidate.folio_label)
-        for candidate in allowed
+        for candidate in (expected.primary, *expected.backups)
     ):
         raise ValueError(f"invalid final concept for original panel tag {row.tag_id}")
     if row.reviewer_verdict in ("rejected", "unreviewed"):
@@ -152,13 +150,14 @@ def _bind_review_export(
 ) -> list[SpanAnnotation]:
     if panel_jobs is None:
         raise ValueError("supply --panel-jobs for native folio-enrich review exports")
+    filename = f"{export.job_id}.json"
     try:
-        cache = json.loads(_read_panel_job(panel_jobs, f"{export.job_id}.json"))["cache"]
+        cache = parse_job_cache(_read_panel_job(panel_jobs, filename), filename)
     except FileNotFoundError as exc:
         raise ValueError(f"original panel job {export.job_id} not found under {panel_jobs}") from exc
     job = cache["job"]
     result = job["result"]
-    metadata = result.get("metadata", {})
+    metadata = result["metadata"]
     require_current_placement_version(str(export.job_id), metadata)
     document = documents.get(export.document_id)
     if document is None:
@@ -176,7 +175,7 @@ def _bind_review_export(
     if "questioned_verdicts" in metadata:
         raise ValueError(f"job {job_id} is a verdict-check job. Supply the original panel job.")
     originals = {
-        enrich_tag_id(job["review_set"], tag.key): tag
+        enrich_tag_id(job["review_set"], tag.key, metadata.get("tag_id_namespace")): tag
         for tag in TypeAdapter(list[SpanAnnotation]).validate_python(metadata["span_annotations"])
     }
     job_rows = {
@@ -239,13 +238,13 @@ def review_export_annotations(
     return _bind_review_export(_parse_review_export(payload), panel_jobs, documents, ontology_sha256)
 
 
-def load_review_exports(
+def load_review_snapshots(
     paths: Sequence[Path],
     panel_jobs: Path | None,
     documents: Mapping[str, SpanDocument],
     ontology_sha256: str,
-) -> list[SpanAnnotation]:
-    """Read at most one native review snapshot per document, including empty snapshots."""
+) -> dict[str, list[SpanAnnotation]]:
+    """Read native review snapshots keyed by document, including empty snapshots."""
     snapshots: dict[str, tuple[Path, _ReviewExport]] = {}
     for path in paths:
         try:
@@ -259,13 +258,24 @@ def load_review_exports(
                 f"{prior_path} (job {prior.job_id}) and {path} (job {export.job_id})"
             )
         snapshots[export.document_id] = (path, export)
-    verdicts: list[SpanAnnotation] = []
-    for path, export in snapshots.values():
+    verdicts: dict[str, list[SpanAnnotation]] = {}
+    for document_id, (path, export) in snapshots.items():
         try:
-            verdicts.extend(_bind_review_export(export, panel_jobs, documents, ontology_sha256))
+            verdicts[document_id] = _bind_review_export(export, panel_jobs, documents, ontology_sha256)
         except (IndexError, KeyError, OSError, RecursionError, TypeError, ValueError) as exc:
             raise ValueError(f"{path} failed review validation ({exc})") from exc
     return verdicts
+
+
+def load_review_exports(
+    paths: Sequence[Path],
+    panel_jobs: Path | None,
+    documents: Mapping[str, SpanDocument],
+    ontology_sha256: str,
+) -> list[SpanAnnotation]:
+    """Read the annotations from at most one native review snapshot per document."""
+    snapshots = load_review_snapshots(paths, panel_jobs, documents, ontology_sha256)
+    return [tag for snapshot in snapshots.values() for tag in snapshot]
 
 
 @dataclass(frozen=True)

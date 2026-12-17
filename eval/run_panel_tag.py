@@ -90,6 +90,7 @@ def _recover_publication(output: Path) -> None:
     replacement_visible = current.exists()
     # A legacy first publication could only record a replacement that was new.
     had_current = pending.get("had_current", replacement_visible and bool(predecessors))
+    ambiguous_legacy = "had_current" not in pending and had_current
     if any((jobs / name).exists() for name in predecessors) or not (
         replacement_visible or _valid_staged_job(staged, current.stem, pending["document_id"])
     ):
@@ -105,7 +106,11 @@ def _recover_publication(output: Path) -> None:
         fsync_directory(jobs)
         record.unlink()
     except BaseException:
-        _rollback_publication(current, predecessors, had_current=had_current)
+        # With a visible replacement and archived predecessors, a legacy journal
+        # cannot tell us whether the replacement was already current. Leave the
+        # single visible job and journal for the next recovery attempt.
+        if not ambiguous_legacy:
+            _rollback_publication(current, predecessors, had_current=had_current)
         raise
 
 

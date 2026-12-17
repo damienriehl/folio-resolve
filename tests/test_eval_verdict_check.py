@@ -302,7 +302,7 @@ def native_export(document, job):
         ("changed-label", "original_record does not match"),
         ("missing-backup", "original_record does not match"),
         ("invented-swap", "final concept"),
-        ("rejected-backup", "final concept"),
+        ("rejected-unknown", "final concept"),
         ("unreviewed-unknown", "final concept"),
         ("wrong-final-label", "final concept"),
         ("missing-final", "final concept"),
@@ -330,7 +330,8 @@ def test_native_review_refuses_changed_candidates(tmp_path, case, message):
         job["id"] = cache["jobId"] = job_content_id(job)
         stale = native_export(DOC, legacy)
         assert stale["job_id"] != export["job_id"]
-        assert stale["tags"][0]["tag_id"] == row["tag_id"]
+        # Isolate candidate binding even if an export also rewrites tag IDs.
+        stale["tags"][0]["tag_id"] = row["tag_id"]
         stale["job_id"] = stale["tags"][0]["job_id"] = export["job_id"]
         export = stale
     elif case == "changed-label":
@@ -340,7 +341,7 @@ def test_native_review_refuses_changed_candidates(tmp_path, case, message):
     else:
         action, iri, label = {
             "invented-swap": ("swapped", "unlisted", "Unlisted"),
-            "rejected-backup": ("rejected", "petition", "Petition"),
+            "rejected-unknown": ("rejected", "unlisted", "Unlisted"),
             "unreviewed-unknown": ("unreviewed", "unlisted", "Unlisted"),
             "wrong-final-label": ("confirmed", "claim", "Not the claim label"),
             "missing-final": ("confirmed", None, None),
@@ -349,6 +350,61 @@ def test_native_review_refuses_changed_candidates(tmp_path, case, message):
 
     with pytest.raises(ValueError, match=message):
         review_export_annotations(export, tmp_path, {DOC.document_id: DOC}, HASH)
+
+
+def test_legacy_review_cannot_rebind_when_spans_and_candidates_are_identical(tmp_path, monkeypatch):
+    import folio_eval.enrich_job_export as exporter
+
+    original = tag().model_copy(
+        update={"rejected_candidates": (RejectedCandidate(concept="petition", reason="Backup"),)}
+    )
+
+    def build():
+        return enrich_job(DOC, [original], card, ontology_sha256=HASH, is_class=lambda _: True)
+
+    with monkeypatch.context() as legacy_version:
+        legacy_version.setattr(exporter, "PLACEMENT_VERSION", PLACEMENT_VERSION - 1)
+        legacy = build()
+    current = build()
+    export = native_export(DOC, legacy)
+    current_export = native_export(DOC, current)
+    (old_row,) = export["tags"]
+    (current_row,) = current_export["tags"]
+    assert old_row["original_record"] == current_row["original_record"]
+    assert old_row["span"] == current_row["span"]
+    assert export["job_id"] != current_export["job_id"]
+    (tmp_path / f"{current_export['job_id']}.json").write_text(json.dumps(current))
+    export["job_id"] = old_row["job_id"] = current_export["job_id"]
+
+    with pytest.raises(ValueError, match="does not match original panel tag"):
+        review_export_annotations(export, tmp_path, {DOC.document_id: DOC}, HASH)
+    assert old_row["tag_id"] != current_row["tag_id"]
+
+
+def test_native_review_imports_promote_then_reject_with_unrelated_confirmation(tmp_path):
+    original = tag().model_copy(
+        update={"rejected_candidates": (RejectedCandidate(concept="petition", reason="Backup"),)}
+    )
+    confirmed = tag(concept="motion", start=15, end=20)
+    panel_job = enrich_job(
+        DOC, [original, confirmed], card, ontology_sha256=HASH, is_class=lambda _: True,
+    )
+    export = native_export(DOC, panel_job)
+    export["tags"][0].update(
+        reviewer_verdict="rejected", final_concept_iri="petition", final_concept_label="Petition",
+    )
+    (tmp_path / f"{export['job_id']}.json").write_text(json.dumps(panel_job))
+    rejected, unrelated = review_export_annotations(export, tmp_path, {DOC.document_id: DOC}, HASH)
+    assert (rejected.reviewer_verdict, rejected.concept, rejected.final_concept) == (
+        "rejected", "claim", None,
+    )
+    assert unrelated.reviewer_verdict == "confirmed"
+    report = score_spans(
+        [tag(concept="petition"), confirmed], [rejected, unrelated], [DOC],
+        neighbors=lambda _: set(), has_definition=lambda _: True, gold_mode="review",
+    )
+    for counts in (report.strict.overall, report.lenient.overall):
+        assert (counts.tp, counts.fp, counts.fn) == (1, 1, 0)
 
 
 @pytest.mark.parametrize(
@@ -462,10 +518,11 @@ def panel_job_for_native_review():
 def test_panel_job_promote_then_confirm_native_export_scores_promoted_concept(tmp_path):
     from run_panel_tag import _publish_job
 
-    _publish_job(tmp_path, DOC.document_id, panel_job_for_native_review())
     # Captured from folio-enrich f6de313's review-set seed, promote, confirm, and review-export routes.
-    fixture = Path(__file__).parent / "fixtures/spanbench/promote_then_confirm_review.json"
-    export = json.loads(fixture.read_bytes())
+    fixtures = Path(__file__).parent / "fixtures/spanbench"
+    job = json.loads((fixtures / "promote_then_confirm_job.json").read_bytes())
+    _publish_job(tmp_path, DOC.document_id, job)
+    export = json.loads((fixtures / "promote_then_confirm_review.json").read_bytes())
     claim = "https://example.org/spanbench/claim"
     petition = "https://example.org/spanbench/petition"
     assert export["tags"][0]["reviewer_verdict"] == "confirmed"
@@ -485,6 +542,79 @@ def test_panel_job_promote_then_confirm_native_export_scores_promoted_concept(tm
     assert report.strict.to_json()["overall"]["tp"] == 1
     assert report.strict.to_json()["overall"]["fn"] == 0
     assert report.strict.to_json()["overall"]["fp"] == 2
+
+
+@pytest.mark.parametrize("second_review", ["missing", "allowed", "empty", "none", "allow-none"])
+def test_span_score_cli_requires_a_snapshot_for_every_document(
+    tmp_path, monkeypatch, capsys, second_review,
+):
+    import run_span_score as cli
+
+    def save(filename, payload):
+        path = tmp_path / filename
+        path.write_text(json.dumps(payload))
+        return str(path)
+
+    second = DOC.model_copy(update={"document_id": "unreviewed", "document_type": "brief"})
+    predictions = [tag(), tag(), tag(concept="motion", start=15, end=20)]
+    predictions[1:] = [
+        prediction.model_copy(update={"document_id": second.document_id})
+        for prediction in predictions[1:]
+    ]
+    job = enrich_job(DOC, [predictions[0]], card, ontology_sha256=HASH, is_class=lambda _: True)
+    export = native_export(DOC, job)
+    save(f"{export['job_id']}.json", job)
+    gold = [save("review.json", export)]
+    if second_review == "empty":
+        empty_job = enrich_job(second, [], card, ontology_sha256=HASH, is_class=lambda _: True)
+        empty_export = native_export(second, empty_job)
+        save(f"{empty_export['job_id']}.json", empty_job)
+        gold.append(save("empty-review.json", empty_export))
+    argv = [
+        "run_span_score", "--gold-mode", "review",
+        "--documents", save("documents.json", [doc.model_dump() for doc in (DOC, second)]),
+        "--predictions", save("predictions.json", [row.model_dump() for row in predictions]),
+        "--panel-jobs", str(tmp_path),
+        "--passage-gold", save("passage.json", {DOC.document_id: ["claim"], second.document_id: []}),
+    ]
+    if second_review not in {"none", "allow-none"}:
+        argv.extend(["--gold", *gold])
+    if second_review in {"allowed", "allow-none"}:
+        argv.append("--allow-unreviewed")
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(cli, "load_snapshot", lambda _: (None, HASH))
+    monkeypatch.setattr(cli, "has_definition", lambda *_: True)
+    monkeypatch.setattr(cli, "immediate_neighbors", lambda *_: set())
+
+    if second_review in {"missing", "none"}:
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+        assert exc.value.code == 2
+        captured = capsys.readouterr()
+        assert "missing review snapshot" in captured.err and second.document_id in captured.err
+        assert (DOC.document_id in captured.err) == (second_review == "none")
+        assert not captured.out
+        return
+    cli.main()
+    report = json.loads(capsys.readouterr().out)
+    excluded = {"allowed": [second.document_id], "allow-none": [DOC.document_id, second.document_id]}
+    assert report["unreviewed_documents"] == excluded.get(second_review, [])
+    for mode in ("strict", "lenient", "passage_strict"):
+        assert report[mode]["overall"]["tp"] == (0 if second_review == "allow-none" else 1)
+        assert report[mode]["overall"]["fp"] == (2 if second_review == "empty" else 0)
+        assert report[mode]["overall"]["fn"] == 0
+    assert ("brief" in report["strict"]["by_document_type"]) == (second_review == "empty")
+
+
+def test_review_import_reports_filename_when_panel_result_is_not_an_object(tmp_path):
+    job = panel_job_for_native_review()
+    export = native_export(DOC, job)
+    job["cache"]["job"]["result"] = []
+    path = tmp_path / f"{export['job_id']}.json"
+    path.write_text(json.dumps(job))
+
+    with pytest.raises(ValueError, match=rf"{path.name}.*result.*object"):
+        review_export_annotations(export, tmp_path, {DOC.document_id: DOC}, HASH)
 
 
 @pytest.mark.parametrize(
@@ -811,7 +941,12 @@ def test_questioned_verdict_metadata_is_included_in_job_id(tmp_path):
 
     omitted_id, omitted_annotations = publish_question(None, tmp_path / "omitted")
     explicit_id, explicit_annotations = publish_question("claim", tmp_path / "explicit")
-    assert omitted_annotations == explicit_annotations
+    (omitted_row,) = omitted_annotations
+    (explicit_row,) = explicit_annotations
+    assert omitted_row["id"] != explicit_row["id"]
+    assert {key: value for key, value in omitted_row.items() if key != "id"} == {
+        key: value for key, value in explicit_row.items() if key != "id"
+    }
     assert omitted_id != explicit_id
     assert publish_question(None, tmp_path / "repeat")[0] == omitted_id
 
