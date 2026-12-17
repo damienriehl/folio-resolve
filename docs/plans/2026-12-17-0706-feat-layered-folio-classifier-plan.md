@@ -17,7 +17,7 @@ execution: code
 - **Product authority:** Damien, in session on 2026-12-17. Experiments are benchmark evidence; the 2026-09-21 adoption gate in `docs/migration/SCHEDULE.md` still governs any change to a consumer's production pipeline.
 - **Authority order:** Product Contract Requirements win on behavior; Planning Contract KTDs win on mechanism; units implement both and amend neither.
 - **Stop conditions:** Stop a unit at an external blocker instead of substituting another route. Stop any paid run before the batch that would cross the KTD9 cap.
-- **Execution profile:** Codex workers implement each unit against fake runners; the orchestrator verifies artifacts, runs every live model call, and ships. The work ships as eight pull requests, grouped under Implementation Units.
+- **Execution profile:** Codex workers implement each unit against fake runners; the orchestrator verifies artifacts, runs every live model call, and ships. The work ships as nine pull requests, grouped under Implementation Units.
 - **Open blockers:** none for H0 and H1. H2's Jev arm needs Damien to store his Jev key with the paste-safe prompt.
 
 Product Contract preservation: changed — R4 and R5 now name a two-model panel, R19 adds answers as real documents, and R21 adds a check of Damien's verdicts. Damien directed all three on 2026-12-17.
@@ -51,6 +51,7 @@ Decision models changed since September: Damien now has Jev access, OpenAI shipp
 - **H0 reviews in folio-enrich's main annotation view.** (session-settled: user-directed — chosen over the proposition review workspace, which is unfinished.) Governs R12, R13.
 - **H0 uses real public documents alongside demo-style exemplars.** (session-settled: user-directed — chosen over the synthetic corpus alone.) Governs R19.
 - **H0 gold comes from a staged panel.** A Claude frontier model and a Codex frontier model tag independently, Damien reviews, then a frontier model questions his verdicts. (session-settled: user-directed — chosen over a single frontier tagger: Codex capacity is plentiful and each stage catches the one before.) Governs R4, R5, R21.
+- **Gold documents become public demo items.** (session-settled: user-directed, 2026-12-17 — chosen over keeping gold as benchmark data only.) Governs R22.
 - **Jev spend is capped at $10, synthetic and public passages only.** (session-settled: user-approved, 2026-12-17.) Governs R11.
 
 ### Requirements
@@ -76,6 +77,7 @@ Decision models changed since September: Damien now has Jev access, OpenAI shipp
 - R13. The review screen shows each tag's near misses, and Damien can swap a tag for one of its near misses, confirm it, or reject it, in one action each.
 - R20. The review screen can order tags so the least certain come first, so a short review covers the decisions most likely to be wrong.
 - R21. After Damien's review, a frontier model rereads his verdicts and returns a short list of the ones it would question, each with its reason, for him to confirm or change.
+- R22. Once adjudicated, the gold documents (the Presto complaint, answer, and order, and the contracts) appear among the demo items on `enrich.openlegalstandard.org`, showing their adjudicated tags and labeled as gold standard.
 - R15. Damien's verdicts are saved as the adjudicated gold, and every later experiment reports against both the original gold and the adjudicated gold.
 
 **H1: candidate lanes**
@@ -234,7 +236,7 @@ Waits on: nothing to start. U3's real excerpts need the orchestrator to fetch th
 **Goal:** The excerpts R19 names exist in the repo, each traceable to its source.
 **Requirements:** R19.
 **Files:** `eval/spanbench/h0/documents/*.txt` (new), `eval/spanbench/h0/manifest.json` (new), `tests/test_eval_spanbench_manifest.py` (new).
-**Approach:** Damien supplied the litigation core on 2026-12-17, all from *National Presto Industries, Inc. v. U.S. Merchants Financial Group, Inc.*, No. 0:18-cv-03321 (D. Minn.): the complaint (Doc. 1, eleven counts), the answer with sixteen affirmative defenses and counterclaims (Doc. 13), and the summary-judgment order (Doc. 335). Contracts are long, complex agreements in three transactional areas: an executive employment agreement, a merger agreement, and a credit agreement. A motion and a brief complete the litigation types. One document per type at minimum, per KTD8, plus four passages taken from `eval/synthetic/corpus_v1.jsonl` so R4's comparison with the existing gold has data. Modeled exemplars are marked `modeled` in the manifest and follow the style of folio-enrich's demo items. A worker has no network, so the orchestrator fetches real documents and hands the worker the texts.
+**Approach:** Damien supplied the litigation core on 2026-12-17, all from *National Presto Industries, Inc. v. U.S. Merchants Financial Group, Inc.*, No. 0:18-cv-03321 (D. Minn.): the complaint (Doc. 1, eleven counts), the answer with sixteen affirmative defenses and counterclaims (Doc. 13), and the summary-judgment order (Doc. 335). The same docket's public RECAP copies supply the brief (Doc. 243, memorandum supporting summary judgment), a motion (Doc. 39, motion to compel), and a fee memorandum (Doc. 763). Contracts are long, complex agreements from SEC filings in three transactional areas: an executive employment agreement (Intelligent Protection Management Corp., 8-K of 2025-01-02, Ex. 10.5; about 9,800 words), a merger agreement (Inozyme Pharma and BioMarin, 8-K of 2025-05-16, Ex. 2.1; about 43,700 words), and a credit agreement (Galaxy Gaming and BMO Bank, 8-K of 2025-01-06, Ex. 10.1; about 35,100 words). One document per type at minimum, per KTD8, plus four passages taken from `eval/synthetic/corpus_v1.jsonl` so R4's comparison with the existing gold has data. Modeled exemplars are marked `modeled` in the manifest and follow the style of folio-enrich's demo items. A worker has no network, so the orchestrator fetches real documents and hands the worker the texts.
 **Test scenarios:**
 - Every document file has a manifest row and every row has a file.
 - Every `real` row carries court or agency, identifier, URL, retrieval date, and filer.
@@ -310,6 +312,22 @@ Waits on: Group B1 merged.
 - Feedback on a property tag is stored and returned.
 - An existing demo job with no alternates renders and exports as before.
 **Verification:** A browser run with screenshots shows a property swap and an individual rejection, both present in the U7 export.
+
+### Group B3: gold documents as demo items (folio-enrich, one pull request: U14)
+
+Waits on: the gold pull request merged in folio-resolve; Group B2 merged.
+
+#### U14. Gold-standard demo items
+
+**Goal:** R22.
+**Requirements:** R22.
+**Files:** `frontend/demos/` (new gold demo files), `frontend/index.html` (demo list entries), `backend/scripts/generate_demos.py` and the demo tests under `backend/tests/` as the existing demo bake requires.
+**Approach:** Convert each adjudicated job to the demo payload, with reviewer state cleared and rejected tags removed. List the items in the demo picker under a "Gold standard" label with the case or filing named. Follow the existing demo bake's version stamps and density and freshness tests. Very long documents ship as the reviewed sections if the full file makes the page slow; the worker measures load time and says which. Deploy through folio-enrich's normal release to `enrich.openlegalstandard.org`.
+**Test scenarios:**
+- Each gold demo loads, renders all three layers, and shows nested tags.
+- No rejected tag and no reviewer note appears in a gold demo.
+- Existing demos and the demo-data tests pass unchanged.
+**Verification:** A browser check with screenshots on the deployed site shows each gold demo.
 
 ### Orchestrator-run steps
 
