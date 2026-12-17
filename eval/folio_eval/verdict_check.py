@@ -75,9 +75,15 @@ def review_export_annotations(
     """Bind a folio-enrich review export to its original panel job and document."""
     export = _ReviewExport.model_validate(payload)
     document = documents[export.document_id]
-    job = json.loads((panel_jobs / f"{export.job_id}.json").read_text(encoding="utf-8"))["cache"][
-        "job"
-    ]
+    filename = f"{export.job_id}.json"
+    try:
+        job_bytes = (panel_jobs / filename).read_bytes()
+    except FileNotFoundError:
+        sibling = {"jobs": "superseded", "superseded": "jobs"}.get(panel_jobs.name)
+        if sibling is None:
+            raise
+        job_bytes = (panel_jobs.with_name(sibling) / filename).read_bytes()
+    job = json.loads(job_bytes)["cache"]["job"]
     metadata = job["result"]["metadata"]
     if (
         job["id"] != str(export.job_id)
@@ -387,14 +393,13 @@ def publish_verdict_check(
             is_class=is_class,
             review_set=f"Verdict check · {document.document_id}",
             review_reasons=review_reasons,
+            additional_metadata={
+                "questioned_verdicts": [tag.model_dump(mode="json") for tag in originals.values()],
+                "verdict_review_keys": review_keys,
+            },
         )
         job_id = job["cache"]["jobId"]
         job_ids[document.document_id] = job_id
-        metadata = job["cache"]["job"]["result"]["metadata"]
-        metadata["questioned_verdicts"] = [
-            tag.model_dump(mode="json") for tag in originals.values()
-        ]
-        metadata["verdict_review_keys"] = review_keys
         _atomic_write(output / "jobs" / f"{job_id}.json", job)
     report: dict[str, object] = {
         "ontology_sha256": ontology_sha256,

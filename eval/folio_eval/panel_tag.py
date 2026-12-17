@@ -15,7 +15,7 @@ import tempfile
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 from contextlib import contextmanager
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, partial
 from itertools import islice, product
 from pathlib import Path
 from textwrap import shorten
@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 CHECKPOINT_VERSION = 2
+PLACEMENT_VERSION = 1
 ENV = "/usr/bin/env"
 ConceptExists = Callable[[str, Layer], bool]
 NarrativeSources = Mapping[str, Sequence[tuple[int, int]]]
@@ -48,6 +49,7 @@ LookupMode = Literal["mcp", "inline"]
 _LocationFailure = Literal["unlocatable", "ambiguous", "boundary"]
 _WHITESPACE = re.compile(r"\s+")
 _WORD = re.compile(r"\w+(?:[\u2019'-]\w+)*")
+_NONWORD = re.compile(r"[^\w]+")
 INLINE_CANDIDATE_LIMIT = 128
 _MCP_GUIDANCE = (
     "Use the FOLIO lookup tool with an operation (search, card, parents, or children), "
@@ -77,6 +79,7 @@ def inline_candidates(
     limit: int = INLINE_CANDIDATE_LIMIT,
     preserve_edge_punctuation: bool = True,
     include_punctuation_only: bool = True,
+    include_in_word_punctuation: bool = True,
 ) -> tuple[InlineCandidate, ...]:
     """Rank by matched phrase length, matching case, first occurrence, and IRI."""
     from .concept_card import concept_card
@@ -110,10 +113,16 @@ def inline_candidates(
                     if iri not in best or rank < best[iri]:
                         best[iri] = rank
     if include_punctuation_only:
-        # Labels without words can only occur in the gaps between word matches.
-        gap_starts = [0, *(word.end() for word in words)]
-        gap_ends = [*(word.start() for word in words), len(text)]
-        for lo, hi in zip(gap_starts, gap_ends, strict=True):
+        if include_in_word_punctuation:
+            gaps: Iterable[tuple[int, int]] = (match.span() for match in _NONWORD.finditer(text))
+        else:
+            # Reconstruct tables that only searched gaps between whole words.
+            gaps = zip(
+                [0, *(word.end() for word in words)],
+                [*(word.start() for word in words), len(text)],
+                strict=True,
+            )
+        for lo, hi in gaps:
             gap, offsets = _normalize_with_offsets(text[lo:hi])
             for i, char in enumerate(gap):
                 if char == " ":
@@ -253,6 +262,7 @@ class PanelReply(SpanRecord):
     unknown_concepts: int = 0
     error: str | None = None
     raw_reply: str | None = None
+    placement_version: int | None = None
     tags_returned: int = 0
     dropped_unlocatable: int = 0
     dropped_ambiguous: int = 0
@@ -299,9 +309,13 @@ def parse_panel_reply(
     try:
         parsed = _Proposal.model_validate_json(reply.events)
     except ValidationError:
-        return PanelReply(error="invalid_response", raw_reply=reply.events)
+        return PanelReply(
+            error="invalid_response", raw_reply=reply.events, placement_version=PLACEMENT_VERSION
+        )
     if not parsed.tags and "error" in parsed.model_fields_set:
-        return PanelReply(error="reported_error", raw_reply=reply.events)
+        return PanelReply(
+            error="reported_error", raw_reply=reply.events, placement_version=PLACEMENT_VERSION
+        )
     locator = _locator if _locator is not None else _SpanLocator(document.text)
     tags: list[SpanAnnotation] = []
     location_failures = dict.fromkeys(("unlocatable", "ambiguous", "boundary"), 0)
@@ -359,6 +373,7 @@ def parse_panel_reply(
         unknown_concepts=unknown + unknown_candidates,
         error="no_usable_tags" if parsed.tags and not tags else None,
         raw_reply=reply.events,
+        placement_version=PLACEMENT_VERSION,
         tags_returned=len(parsed.tags),
         dropped_unlocatable=location_failures["unlocatable"],
         dropped_ambiguous=location_failures["ambiguous"],
@@ -479,33 +494,35 @@ def collect_panel(
             locator = _SpanLocator(document.text)
             for source, run in sorted(runners.items()):
                 previous = replies.get(source)
-                if relocate:
-                    raw_reply = previous.raw_reply if previous is not None else None
-                    if previous is not None and raw_reply is None:
-                        if previous.succeeded:
-                            raise ValueError(
-                                f"no stored raw reply for {document.document_id} ({source})"
-                            )
+                parse = partial(
+                    parse_panel_reply,
+                    document=document,
+                    source=source,
+                    concept_exists=concept_exists,
+                    narrative=narrative,
+                    candidate_iris=candidate_iris if source in inline_sources else None,
+                    _locator=locator,
+                )
+                result = None
+                if previous is not None and previous.raw_reply is not None:
+                    if relocate or previous.placement_version != PLACEMENT_VERSION:
+                        result = parse(RunnerReply(previous.raw_reply))
+                        # Retry failures already recorded by the old run. A newly
+                        # rejected placement is reported as such on this pass.
+                        if not relocate and not previous.succeeded and not result.succeeded:
+                            result = None
+                    elif previous.succeeded:
                         continue
-                    reply = RunnerReply(raw_reply) if raw_reply is not None else None
-                else:
-                    if previous is not None and previous.succeeded:
-                        continue
+                if result is None:
                     try:
-                        reply = run(inline_prompt if source in inline_sources else prompt, cwd)
+                        reply = None if relocate else run(
+                            inline_prompt if source in inline_sources else prompt, cwd
+                        )
                     except (ValueError, subprocess.SubprocessError, FileNotFoundError):
                         reply = None
-                if reply is None:
-                    result = PanelReply(error="missing_reply" if relocate else "runner_failed")
-                else:
-                    result = parse_panel_reply(
-                        reply,
-                        document,
-                        source,
-                        concept_exists,
-                        narrative=narrative,
-                        candidate_iris=candidate_iris if source in inline_sources else None,
-                        _locator=locator,
+                    result = parse(reply) if reply is not None else PanelReply(
+                        error="missing_reply" if relocate else "runner_failed",
+                        placement_version=PLACEMENT_VERSION,
                     )
                 if result.error:
                     LOGGER.warning(
@@ -576,6 +593,13 @@ def _lookup_args(cwd: Path) -> list[str]:
     return ["-i", str(cwd / "folio-lookup"), "--mcp"]
 
 
+def _decode_envelope(raw: str) -> object:
+    try:
+        return json.loads(raw)
+    except RecursionError as exc:
+        raise ValueError("panel provider envelope exceeds decoder nesting limit") from exc
+
+
 @dataclass(frozen=True)
 class LookupCodexRunner:
     model: str
@@ -638,7 +662,7 @@ class LookupCodexRunner:
         for line in _run_cli(argv, prompt, cwd, self.timeout).splitlines():
             if not line.strip():
                 continue
-            event = json.loads(line)
+            event = _decode_envelope(line)
             if not isinstance(event, dict) or not isinstance(event.get("type"), str):
                 raise ValueError("invalid Codex panel event")
             last_type = event["type"]
@@ -688,10 +712,10 @@ class LookupClaudeRunner:
         if use_mcp:
             argv.extend(["--allowedTools", "mcp__folio__lookup"])
         argv.extend(["--permission-mode", "dontAsk"])
-        result = json.loads(_run_cli(argv, prompt, cwd, self.timeout))
+        result = _decode_envelope(_run_cli(argv, prompt, cwd, self.timeout))
         if (
             not isinstance(result, dict)
-            or result.get("is_error")
+            or result.get("is_error", False) is not False
             or not isinstance(result.get("result"), str)
         ):
             raise ValueError("Claude panel turn did not complete")

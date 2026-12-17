@@ -8,6 +8,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from folio_eval.concept_card import concept_card
@@ -37,25 +38,46 @@ DEFAULT_TEMPLATE = Path(__file__).parent / "spanbench/h0/prompt_template_v2.md"
 
 
 def _publish_job(output: Path, document_id: str, job: dict[str, Any]) -> None:
-    """Archive prior files before exposing a new current job."""
+    """Stage a replacement, archive prior jobs, then publish atomically."""
     jobs = output / "jobs"
     superseded = output / "superseded"
     current = jobs / f'{job["cache"]["jobId"]}.json'
-    for path in jobs.glob("*.json"):
-        if path == current:
-            continue
+    jobs.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".pending-", dir=jobs) as staging:
+        replacement = Path(staging) / current.name
+        _atomic_write(replacement, job)
+        had_current = current.exists()
+        published = False
+        archived: list[tuple[Path, Path]] = []
         try:
-            previous = json.loads(path.read_bytes())
-        except FileNotFoundError:
-            # A concurrent run can archive a different document's job.
-            continue
-        if previous["cache"]["job"]["result"]["metadata"]["document_id"] == document_id:
-            superseded.mkdir(exist_ok=True)
-            path.replace(superseded / path.name)
-            fsync_directory(superseded)
+            for path in jobs.glob("*.json"):
+                if path == current:
+                    continue
+                try:
+                    previous = json.loads(path.read_bytes())
+                except FileNotFoundError:
+                    # A concurrent run can archive a different document's job.
+                    continue
+                if previous["cache"]["job"]["result"]["metadata"]["document_id"] == document_id:
+                    superseded.mkdir(exist_ok=True)
+                    destination = superseded / path.name
+                    path.replace(destination)
+                    archived.append((path, destination))
+            if archived:
+                fsync_directory(superseded)
+                fsync_directory(output)
+            replacement.replace(current)
+            published = True
             fsync_directory(jobs)
-            fsync_directory(output)
-    _atomic_write(current, job)
+        except BaseException:
+            for original, destination in reversed(archived):
+                destination.replace(original)
+            if archived:
+                if published and not had_current:
+                    current.unlink()
+                fsync_directory(jobs)
+                fsync_directory(superseded)
+            raise
 
 
 def run_panel(
@@ -103,6 +125,7 @@ def run_panel(
         candidate_lookup = partial(inline_candidates, labels) if labels is not None else None
         legacy_candidate_lookups = (
             (
+                partial(inline_candidates, labels, include_in_word_punctuation=False),
                 partial(inline_candidates, labels, include_punctuation_only=False),
                 partial(
                     inline_candidates,

@@ -226,6 +226,66 @@ def test_native_review_export_recovers_original_votes_and_ignores_rejected_final
         review_export_annotations(export, tmp_path, {DOC.document_id: DOC}, HASH)
 
 
+def test_native_review_exports_load_both_current_and_superseded_jobs(tmp_path):
+    from folio_eval.enrich_job_export import enrich_job
+    from folio_eval.verdict_check import review_export_annotations
+    from run_panel_tag import _publish_job
+
+    def publish_panel_export(original):
+        panel_job = enrich_job(DOC, [original], card, ontology_sha256=HASH, is_class=lambda _: True)
+        _publish_job(tmp_path, DOC.document_id, panel_job)
+        job = panel_job["cache"]["job"]
+        (row,) = job["result"]["annotations"]
+        return {
+            "job_id": job["id"],
+            "document_id": DOC.document_id,
+            "tags": [{
+                "job_id": job["id"],
+                "document_id": DOC.document_id,
+                "tag_id": row["id"],
+                "span": row["span"],
+                "layer": "class",
+                "final_concept_iri": "claim",
+                "reviewer_verdict": "confirmed",
+            }],
+        }
+
+    documents = {DOC.document_id: DOC}
+    partial_export = publish_panel_export(tag())
+    jobs = tmp_path / "jobs"
+    partial = review_export_annotations(partial_export, jobs, documents, HASH)
+    complete_export = publish_panel_export(tag(agreed=True))
+    assert complete_export["job_id"] != partial_export["job_id"]
+    for directory in (jobs, tmp_path / "superseded"):
+        assert review_export_annotations(partial_export, directory, documents, HASH) == partial
+        (complete,) = review_export_annotations(complete_export, directory, documents, HASH)
+        assert complete.sources == ("first", "second")
+    partial_export["tags"][0]["span"]["text"] = "Changed"
+    with pytest.raises(ValueError, match="does not match original panel tag"):
+        review_export_annotations(partial_export, jobs, documents, HASH)
+
+
+def test_questioned_verdict_metadata_is_included_in_job_id(tmp_path):
+    def publish_question(final, output):
+        original = tag(final=final)
+        report = publish_verdict_check(
+            [DOC], [VerdictQuestion("definition_conflict", (original,), "Check the meaning.")],
+            output, card, ontology_sha256=HASH, is_class=lambda _: True,
+        )
+        job_id = report["job_ids"][DOC.document_id]
+        cache = json.loads((output / "jobs" / f"{job_id}.json").read_bytes())["cache"]
+        assert cache["jobId"] == cache["job"]["id"] == job_id
+        result = cache["job"]["result"]
+        assert result["metadata"]["questioned_verdicts"][0]["final_concept"] == final
+        return job_id, result["annotations"]
+
+    omitted_id, omitted_annotations = publish_question(None, tmp_path / "omitted")
+    explicit_id, explicit_annotations = publish_question("claim", tmp_path / "explicit")
+    assert omitted_annotations == explicit_annotations
+    assert omitted_id != explicit_id
+    assert publish_question(None, tmp_path / "repeat")[0] == omitted_id
+
+
 def test_casefold_collision_cannot_be_reported_as_one_phrase(tmp_path):
     doc = DOC.model_copy(update={"text": "Maße. Masse."})
     first = tag(start=0, end=4)

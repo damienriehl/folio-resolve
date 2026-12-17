@@ -434,7 +434,10 @@ def test_inline_candidate_labels_keep_edge_punctuation(ontology_file, text):
     assert [row.card.iri for row in inline_candidates(labels, text)] == [iri]
 
 
-@pytest.mark.parametrize(("text", "label"), [("§", "§"), ("See [§].", "§"), ("!\t\n  ?", "! ?")])
+@pytest.mark.parametrize(
+    ("text", "label"),
+    [("§", "§"), ("See [§].", "§"), ("!\t\n  ?", "! ?"), ("a - b", "-"), ("a-b", "-")],
+)
 def test_inline_candidates_include_punctuation_only_labels(ontology_file, text, label):
     from folio_eval.lookup_labels import ExactLabelLookup
     from folio_eval.panel_tag import inline_candidates
@@ -544,8 +547,17 @@ def test_cli_inline_is_tool_free_and_restricts_tags_and_rejections(
             '{"type":"turn.completed"}',
         ),
         ("claude", "[]"),
+        ("codex", "[" * 16000 + "null" + "]" * 16000),
+        ("claude", "[" * 16000 + "null" + "]" * 16000),
+        ("claude", json.dumps({"is_error": [], "result": '{"tags":[]}'})),
+        ("claude", json.dumps({"is_error": None, "result": '{"tags":[]}'})),
+        ("claude", json.dumps({"is_error": 0, "result": '{"tags":[]}'})),
     ],
-    ids=["null-event", "null-item", "non-string-answer", "non-object-response"],
+    ids=[
+        "null-event", "null-item", "non-string-answer", "non-object-response",
+        "codex-decoder-recursion", "claude-decoder-recursion", "list-error-flag",
+        "null-error-flag", "numeric-error-flag",
+    ],
 )
 def test_malformed_provider_envelope_is_retryable(tmp_path, monkeypatch, provider, malformed):
     import folio_eval.panel_tag as panel
@@ -669,6 +681,131 @@ def test_resume_exports_only_current_job_and_preserves_superseded_ids(ontology_f
     assert resumed["passage_strict"]["merged"]["overall"]["tp"] == 1
 
 
+@pytest.mark.parametrize("failure", ["stage", "publish", "sync"])
+def test_job_replacement_failure_preserves_current_job(tmp_path, monkeypatch, failure):
+    import run_panel_tag as panel
+
+    def job(job_id):
+        return {
+            "cache": {
+                "jobId": job_id,
+                "job": {"result": {"metadata": {"document_id": "doc-0"}}},
+            }
+        }
+
+    panel._publish_job(tmp_path, "doc-0", job("prior"))
+    prior = tmp_path / "jobs" / "prior.json"
+    new = tmp_path / "jobs" / "replacement.json"
+    prior_bytes = prior.read_bytes()
+    observed = []
+
+    def fail_write(path, payload):
+        observed.append(prior.exists())
+        raise OSError("injected replacement failure")
+
+    original_replace = Path.replace
+
+    def fail_publish(path, dest):
+        if dest == new:
+            observed.append((tmp_path / "superseded" / prior.name).read_bytes())
+            raise OSError("injected replacement failure")
+        return original_replace(path, dest)
+
+    original_sync = panel.fsync_directory
+
+    def fail_sync(path):
+        if path == prior.parent and new.exists():
+            observed.append((tmp_path / "superseded" / prior.name).read_bytes())
+            raise OSError("injected replacement failure")
+        original_sync(path)
+
+    with monkeypatch.context() as fault:
+        if failure == "stage":
+            fault.setattr(panel, "_atomic_write", fail_write)
+        elif failure == "publish":
+            fault.setattr(Path, "replace", fail_publish)
+        else:
+            fault.setattr(panel, "fsync_directory", fail_sync)
+        with pytest.raises(OSError, match="injected replacement failure"):
+            panel._publish_job(tmp_path, "doc-0", job("replacement"))
+    assert observed == ([True] if failure == "stage" else [prior_bytes])
+    assert list(prior.parent.iterdir()) == [prior]
+    assert prior.read_bytes() == prior_bytes
+    panel._publish_job(tmp_path, "doc-0", job("replacement"))
+    assert list(prior.parent.iterdir()) == [new]
+    assert (tmp_path / "superseded" / prior.name).read_bytes() == prior_bytes
+
+
+@pytest.mark.parametrize("old_version", [None, 0], ids=["unversioned", "older"])
+def test_resume_replaces_stale_location_before_merge_scoring_and_export(
+    ontology_file, tmp_path, old_version
+):
+    from run_panel_tag import run_panel
+
+    claim = "https://folio.openlegalstandard.org/Rclaim"
+    vote = {**TAG, "concept": claim, "quote": "claim"}
+    doc = document(text="counterclaim; claim")
+    kwargs = {
+        "ontology": ontology_file, "template": TEMPLATE, "output": tmp_path,
+        "model_identities": {"a": "fake", "b": "fake"}, "passage_gold": {doc.document_id: {claim}},
+    }
+    run_panel([doc], {"a": FakeRunner(vote), "b": FakeRunner({**vote, "quote": "Other"})}, **kwargs)
+    (path,) = (tmp_path / "checkpoints").glob("*.json")
+    old = json.loads(path.read_text())
+    saved = old["replies"]["a"]
+    assert (saved["tags"][0]["start"], saved["tags"][0]["end"]) == (14, 19)
+    saved["raw_reply"] = json.dumps({"tags": [{**vote, "before": "counter", "after": ";"}]})
+    for reply in old["replies"].values():
+        reply.pop("placement_version", None)
+        if old_version is not None:
+            reply["placement_version"] = old_version
+    path.write_text(json.dumps(old))
+
+    peer = FakeRunner(vote)
+    run_panel([doc], {"a": FakeRunner(stop_after=0), "b": peer}, **kwargs)
+    assert len(peer.prompts) == 1
+    report_path = tmp_path / "panel-report.json"
+    report = json.loads(report_path.read_bytes())
+    assert report["coverage"] == {"complete": 0, "total": 1}
+    assert report["passage_strict"]["coverage"] == {"complete": 0, "total": 1}
+    assert report["agreement"]["tp"] == 0
+    assert report["documents"][doc.document_id]["replies"]["a"]["dropped_boundary"] == 1
+    (job,) = (tmp_path / "jobs").glob("*.json")
+    tags = json.loads(job.read_bytes())["cache"]["job"]["result"]["metadata"]["span_annotations"]
+    assert [tag["sources"] for tag in tags] == [["b"]]
+    current = json.loads(path.read_text())
+    assert current["fingerprint"] == old["fingerprint"]
+    assert current["replies"]["a"]["raw_reply"] == saved["raw_reply"]
+    assert all(reply["placement_version"] > 0 for reply in current["replies"].values())
+
+    run_panel([doc], dict.fromkeys(("a", "b"), FakeRunner(stop_after=0)), relocate=True, **kwargs)
+    assert json.loads(report_path.read_bytes()) == report
+
+
+@pytest.mark.parametrize("relocate_first", [False, True])
+def test_missing_raw_reply_is_failed_on_relocate_and_retried_on_resume(tmp_path, relocate_first):
+    first, second = FakeRunner(stop_after=1), FakeRunner(stop_after=1)
+    out = tmp_path / "checkpoints"
+    doc = document()
+    collect([doc], first, second, out)
+    (path,) = out.glob("*.json")
+    saved = json.loads(path.read_text())
+    del saved["replies"]["first"]["raw_reply"]
+    path.write_text(json.dumps(saved))
+
+    if relocate_first:
+        (relocated,) = collect_panel(
+            [doc], {"first": first, "second": second}, template=TEMPLATE, cwd=tmp_path,
+            checkpoint_dir=out, ontology_sha256=HASH, concept_exists=concept_exists, relocate=True,
+        )
+        missing = relocated.replies["first"]
+        assert missing.error == "missing_reply" and not missing.succeeded and not missing.tags
+    retry = FakeRunner()
+    (resumed,) = collect([doc], retry, second, out)
+    assert retry.prompts == first.prompts
+    assert resumed.replies["first"].succeeded and resumed.replies["first"].raw_reply
+
+
 def test_relocate_checkpoint_written_by_730cfed_with_inline_candidates(ontology_file, tmp_path):
     import hashlib
 
@@ -758,7 +895,14 @@ def test_resume_older_checkpoint_reuses_verified_original_prompt_and_table(
         assert len(after["replies"]["b"]["tags"]) == 2
 
 
-def test_resume_checkpoint_from_before_punctuation_only_candidates(ontology_file, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("text", "label", "legacy_option"),
+    [("§ Claim", "§", "include_punctuation_only"), ("a-b Claim", "-", "include_in_word_punctuation")],
+    ids=["36751e9", "a282b93"],
+)
+def test_resume_checkpoint_from_before_punctuation_only_candidates(
+    ontology_file, tmp_path, monkeypatch, text, label, legacy_option
+):
     from functools import partial
 
     import run_panel_tag as panel
@@ -766,11 +910,11 @@ def test_resume_checkpoint_from_before_punctuation_only_candidates(ontology_file
     # Add the punctuation as an alternate so the snapshot can also match the word label.
     ontology_file.write_text(ontology_file.read_text().replace(
         "<skos:altLabel>Rule (c)</skos:altLabel>",
-        "<skos:altLabel>Rule (c)</skos:altLabel><skos:altLabel>§</skos:altLabel>",
+        f"<skos:altLabel>Rule (c)</skos:altLabel><skos:altLabel>{label}</skos:altLabel>",
     ))
-    doc = document(text="§ Claim")
+    doc = document(text=text)
     claim = {**TAG, "concept": "https://folio.openlegalstandard.org/Rclaim"}
-    section = {**TAG, "concept": "https://folio.openlegalstandard.org/Rsection", "quote": "§"}
+    section = {**TAG, "concept": "https://folio.openlegalstandard.org/Rsection", "quote": label}
     failed, peer = FakeRunner({**claim, "quote": "Other"}), FakeRunner(claim)
     kwargs = {
         "ontology": ontology_file, "template": TEMPLATE, "output": tmp_path,
@@ -779,10 +923,15 @@ def test_resume_checkpoint_from_before_punctuation_only_candidates(ontology_file
     }
     with monkeypatch.context() as previous:
         previous.setattr(
-            panel, "inline_candidates", partial(panel.inline_candidates, include_punctuation_only=False)
+            panel, "inline_candidates", partial(panel.inline_candidates, **{legacy_option: False})
         )
         panel.run_panel([doc], {"a": failed, "b": peer}, **kwargs)
     assert "| https://folio.openlegalstandard.org/Rsection |" not in failed.prompts[0]
+    (checkpoint,) = (tmp_path / "checkpoints").glob("*.json")
+    old = json.loads(checkpoint.read_bytes())
+    for reply in old["replies"].values():
+        del reply["placement_version"]
+    checkpoint.write_text(json.dumps(old))
 
     retry = FakeRunner([claim, section])
     panel.run_panel([doc], {"a": retry, "b": peer}, **kwargs)

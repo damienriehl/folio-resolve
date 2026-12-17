@@ -51,6 +51,7 @@ def enrich_job(
     is_class: Callable[[str], bool],
     review_set: str = "Span benchmark panel",
     review_reasons: Mapping[SpanKey, str] | None = None,
+    additional_metadata: Mapping[str, object] | None = None,
 ) -> dict[str, Any]:
     """Write the main-view job shape and retain lossless panel rows in result metadata.
 
@@ -203,6 +204,7 @@ def enrich_job(
             "properties": properties,
             "individuals": individuals,
             "metadata": {
+                **(additional_metadata or {}),
                 "document_id": document.document_id,
                 "document_type": document.document_type,
                 "ontology_sha256": ontology_sha256,
