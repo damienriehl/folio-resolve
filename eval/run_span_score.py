@@ -11,7 +11,11 @@ from folio_eval.resolve_labels import folio_cache_file
 from folio_eval.span_ontology import has_definition, immediate_neighbors, load_snapshot
 from folio_eval.span_schema import LAYERS, SpanAnnotation, SpanDocument
 from folio_eval.span_score import score_passage_report, score_spans
-from folio_eval.verdict_check import group_review_snapshots, load_review_snapshots
+from folio_eval.verdict_check import (
+    group_review_snapshots,
+    load_review_snapshots,
+    unreviewed_policies,
+)
 from pydantic import TypeAdapter
 
 
@@ -126,6 +130,9 @@ def main() -> None:
             snapshots = load_review_snapshots(
                 args.gold or [], args.panel_jobs, by_id, digest, layers=args.layers,
             )
+            groups = group_review_snapshots(
+                snapshots, by_policy=args.by_policy, require_settled_policy=args.require_settled_policy,
+            )
             unreviewed = by_id.keys() - snapshots.keys()
             if unreviewed and not args.allow_unreviewed:
                 parser.error(f"missing review snapshot for {', '.join(sorted(unreviewed))}")
@@ -133,52 +140,69 @@ def main() -> None:
                 document_id: snapshot.unresolved_count for document_id, snapshot in snapshots.items()
                 if snapshot.unresolved_count
             }
-            groups = group_review_snapshots(
-                {doc: snapshot for doc, snapshot in snapshots.items() if doc not in unresolved},
-                by_policy=args.by_policy,
-                require_settled_policy=args.require_settled_policy,
-            )
         except ValueError as exc:
             parser.error(str(exc))
-        if not args.by_policy:
-            policy = next(iter(groups), None)
-            result["policy"] = policy.header() if policy else None
-        preview_count = sum(len(group) for policy, group in groups.items() if policy.preview)
-        result.update(
-            unreviewed_documents=sorted(unreviewed),
-            unresolved_documents=unresolved,
-            review_coverage={
-                "scored": sum(len(group) for policy, group in groups.items() if not policy.preview),
-                **({"preview": preview_count} if preview_count else {}),
-                "excluded_incomplete": len(unreviewed),
-                "excluded_unresolved": len(unresolved),
-            },
+        incomplete_by_policy = (
+            unreviewed_policies(args.panel_jobs, {doc: by_id[doc] for doc in unreviewed}, digest)
+            if groups else {}
         )
+        separate_tables = args.by_policy or any(policy.preview for policy in groups)
+        scored = preview_count = 0
         reports = []
         for policy, group in groups.items():
+            resolved = {
+                doc for doc, snapshot in group.items()
+                if snapshot.gold_eligible(policy) or (policy.preview and not snapshot.unresolved_count)
+            }
+            if policy.preview:
+                preview_count += len(resolved)
+            else:
+                scored += len(resolved)
+            header = policy.header()
+            report: dict[str, object] = {
+                "policy": header,
+                "documents": sorted(group),
+                "review_coverage": {
+                    "scored": 0 if policy.preview else len(resolved),
+                    **({"preview": len(resolved)} if policy.preview and resolved else {}),
+                    "excluded_incomplete": incomplete_by_policy.get(policy, 0),
+                    "excluded_unresolved": len(group) - len(resolved),
+                },
+            }
+            reports.append(report)
+            if not args.by_policy:
+                result["policy"] = header
+            if not resolved:
+                continue
             sources: dict[str, list[SpanAnnotation]] = {"human_reviewed": [], "panel_agreed": []}
-            for snapshot in group.values():
-                if not snapshot.gold_eligible(policy) and not (policy.preview and snapshot.policy == policy):
-                    continue
-                for tag in snapshot.annotations:
+            for doc in sorted(resolved):
+                for tag in group[doc].annotations:
                     if tag.reviewer_verdict in {"confirmed", "swapped"}:
                         sources["human_reviewed"].append(tag)
                     elif tag.reviewer_verdict == "unreviewed" and not args.require_human_reviewed:
                         sources["panel_agreed"].append(tag)
             scores = tables(
-                [doc for doc in documents if doc.document_id in group],
-                [tag for tag in predicted if tag.document_id in group],
+                [doc for doc in documents if doc.document_id in resolved],
+                [tag for tag in predicted if tag.document_id in resolved],
                 [tag for tags in sources.values() for tag in tags],
                 sources=sources,
                 label=policy.label if policy.preview else None,
             )
-            reports.append({"policy": policy.header(), "documents": sorted(group), **scores})
-        if args.by_policy or any(policy.preview for policy in groups):
-            result["policy_groups"] = reports
-        elif reports:
-            result.update(reports[0])
-        else:
-            result.update(tables([], [], [], sources={"human_reviewed": [], "panel_agreed": []}))
+            if separate_tables:
+                report.update(scores)
+            else:
+                result.update(documents=sorted(resolved), **scores)
+        result.update(
+            policy_groups=reports,
+            unreviewed_documents=sorted(unreviewed),
+            unresolved_documents=unresolved,
+            review_coverage={
+                "scored": scored,
+                **({"preview": preview_count} if preview_count else {}),
+                "excluded_incomplete": len(unreviewed),
+                "excluded_unresolved": len(unresolved),
+            },
+        )
     print(json.dumps(result, indent=2, ensure_ascii=False))
 
 

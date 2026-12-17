@@ -247,9 +247,9 @@ def test_three_layer_candidates_match_pinned_review_models(tmp_path):
     (clerk_link,) = clerk["class_links"]
     assert clerk_link == {
         **expected_link,
-        "reason": "The identified clerk. / No class (left) — No verified class.",
-        "sources": ["right", "left"],
+        "reason": "The identified clerk. left proposed no class: No verified class.",
     }
+    assert clerk["sources"] == ["right"]
     assert clerk["alternates"] == [None]
     assert single["class_links"] == [] and single["alternates"] == []
     assert {(step["stage"], step["action"]) for step in annotation["lineage"]} == {
@@ -290,8 +290,8 @@ assert filed.alternates[0].sources == ["right"]
 no_class, clerk, single = map(Individual.model_validate, result["individuals"])
 assert no_class.primary_class_link is single.primary_class_link is None
 assert no_class.alternates[0].folio_iri == clerk.primary_class_link.folio_iri
-assert clerk.primary_class_link.reason == "The identified clerk. / No class (left) — No verified class."
-assert clerk.primary_class_link.sources == ["right", "left"]
+assert clerk.primary_class_link.reason == "The identified clerk. left proposed no class: No verified class."
+assert clerk.primary_class_link.sources == ["right"]
 assert {(event.stage, event.action) for event in annotation.lineage} == {
     ("llm_concept", "identified"), ("reconciliation", "merged"),
 }

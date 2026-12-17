@@ -1925,6 +1925,9 @@ def test_v3_policy_blocks_proposed_rules_and_binds_the_digest(owl_file, tmp_path
     marker = json.loads(job.read_text())["cache"]["job"]["result"]["metadata"]["review_source"]
     assert marker["policy_sha256"] == digest
     assert (marker["prompt_template"], marker["policy_status"]) == ("v3", "proposed")
+    _, _, template_body = prompt_path.read_text().partition("\n")
+    assert marker["prompt_template_sha256"] == hashlib.sha256(template_body.encode()).hexdigest()
+    assert report["prompt_template_sha256"] == marker["prompt_template_sha256"]
 
     # An approval changes the policy pin even when the exact prompt rules stay the same.
     policy = json.loads(raw_policy)
@@ -1942,6 +1945,7 @@ def test_v3_policy_blocks_proposed_rules_and_binds_the_digest(owl_file, tmp_path
     approved_report = json.loads((tmp_path / "approved-panel" / "panel-report.json").read_text())
     assert approved_report["policy_sha256"] == hashlib.sha256(approved.read_bytes()).hexdigest()
     assert approved_report["policy_status"] == "approved"
+    assert approved_report["prompt_template_sha256"] == marker["prompt_template_sha256"]
     assert all(runner.prompts[0] == runner.prompts[1] for runner in runners.values())
 
 

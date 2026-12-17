@@ -7,7 +7,7 @@ import re
 import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
 from typing import Any, Literal
@@ -108,26 +108,33 @@ class _ReviewExport(BaseModel):
 
 @dataclass(frozen=True)
 class ReviewPolicy:
-    prompt_template: str
+    prompt_template: str | None = field(compare=False)
     policy_sha256: str | None = None
     policy_status: Literal["proposed", "approved"] | None = None
+    prompt_template_sha256: str | None = None
+    unknown_template_job_id: str | None = None
 
     @classmethod
-    def from_marker(cls, marker: Mapping[str, Any]) -> ReviewPolicy:
-        digest = marker.get("policy_sha256")
+    def from_marker(cls, marker: Mapping[str, Any], job_id: str) -> ReviewPolicy:
         template = marker.get("prompt_template")
+        if template is not None and (not isinstance(template, str) or not template):
+            raise ValueError("review job has an invalid prompt template version")
+        template_digest = marker.get("prompt_template_sha256")
+        if template_digest is not None and (
+            not isinstance(template_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", template_digest)
+        ):
+            raise ValueError("review job has an invalid prompt_template_sha256")
+        digest = marker.get("policy_sha256")
         status = marker.get("policy_status")
-        if digest is None and status is None and template in (None, "v2"):
-            return cls("v2")
-        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
-            raise ValueError("review job has an invalid policy_sha256")
-        # Harness v3 recorded a digest but did not record approval. Keep those
-        # reviews usable in preview without inferring approval from a newer run.
-        if marker.get("harness_version") == 3 and template is None and status is None:
-            return cls("v3", digest, "proposed")
-        if template != "v3" or status not in ("proposed", "approved"):
-            raise ValueError("review job has invalid prompt template or policy status")
-        return cls(template, digest, status)
+        if digest is not None or status is not None:
+            if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise ValueError("review job has an invalid policy_sha256")
+            # Harness v3 recorded the policy digest before it recorded approval.
+            if marker.get("harness_version") == 3 and template is None and status is None:
+                status = "proposed"
+            if status not in ("proposed", "approved"):
+                raise ValueError("review job has invalid policy status")
+        return cls(template, digest, status, template_digest, None if template_digest else job_id)
 
     @property
     def preview(self) -> bool:
@@ -142,6 +149,8 @@ class ReviewPolicy:
     def header(self) -> dict[str, object]:
         return {
             "prompt_template": self.prompt_template,
+            "prompt_template_sha256": self.prompt_template_sha256,
+            **({"unknown_template_job_id": self.unknown_template_job_id} if self.unknown_template_job_id else {}),
             "policy_sha256": self.policy_sha256,
             "policy_status": self.policy_status,
             "label": self.label,
@@ -168,11 +177,14 @@ def group_review_snapshots(
     for document_id, snapshot in sorted(snapshots.items()):
         groups.setdefault(snapshot.policy, {})[document_id] = snapshot
     groups = dict(sorted(groups.items(), key=lambda item: (
-        item[0].prompt_template, item[0].policy_sha256 or "", item[0].policy_status or "",
+        item[0].policy_sha256 or "", item[0].policy_status or "",
+        item[0].prompt_template_sha256 or "", item[0].unknown_template_job_id or "",
     )))
 
     descriptions = [
-        f"{policy.prompt_template}, {policy.policy_sha256 or 'no digest'}, "
+        f"{policy.prompt_template or 'undeclared version'}, "
+        f"template {policy.prompt_template_sha256 or f'unknown template (job {policy.unknown_template_job_id})'}, "
+        f"policy {policy.policy_sha256 or 'no digest'}, "
         f"{'proposed (' + policy.label + ')' if policy.preview else policy.label}: "
         f"{', '.join(documents)}"
         for policy, documents in groups.items()
@@ -366,7 +378,7 @@ def _bind_review_export(
     if "questioned_verdicts" in metadata:
         raise ValueError(f"job {job_id} is a verdict-check job. Supply the original panel job.")
     sources = _require_reply_completion(export, job, marker)
-    policy = ReviewPolicy.from_marker(marker)
+    policy = ReviewPolicy.from_marker(marker, job_id)
     _require_original_candidates(export, layers)
     originals = {
         enrich_tag_id(job["review_set"], tag.key, metadata.get("tag_id_namespace")): tag
@@ -489,6 +501,49 @@ def load_review_exports(
     """Read the annotations from at most one native review snapshot per document."""
     snapshots = load_review_snapshots(paths, panel_jobs, documents, ontology_sha256, layers=layers)
     return [tag for snapshot in snapshots.values() for tag in snapshot.annotations]
+
+
+def unreviewed_policies(
+    panel_jobs: Path | None,
+    documents: Mapping[str, SpanDocument],
+    ontology_sha256: str,
+) -> Counter[ReviewPolicy]:
+    """Attribute missing snapshots only where a current job verifies the document and policy."""
+    policies: Counter[ReviewPolicy] = Counter()
+    if not documents or panel_jobs is None:
+        return policies
+    jobs = panel_jobs.resolve().parent / "jobs"
+    if not jobs.is_dir():
+        return policies
+    matched: dict[str, list[ReviewPolicy]] = defaultdict(list)
+    with panel_job_lock(jobs.parent, shared=True):
+        for path in jobs.glob("*.json"):
+            try:
+                cache = parse_job_cache(path.read_bytes(), path)
+                job = cache["job"]
+                result = job["result"]
+                metadata = result["metadata"]
+                document = documents.get(metadata["document_id"])
+                if (
+                    document is None
+                    or metadata["ontology_sha256"] != ontology_sha256
+                    or "questioned_verdicts" in metadata
+                    or result["canonical_text"]["full_text"] != document.text
+                ):
+                    continue
+                marker = metadata[REVIEW_SOURCE_KEY]
+                require_supported_job_version(path.stem, marker)
+                if (
+                    path.stem == cache["jobId"] == job["id"]
+                    == job_content_id({key: value for key, value in job.items() if key != "id"})
+                    and json.dumps(marker, sort_keys=True) == json.dumps(job_content_marker(job), sort_keys=True)
+                ):
+                    matched[document.document_id].append(ReviewPolicy.from_marker(marker, path.stem))
+            except (KeyError, OSError, RecursionError, TypeError, ValueError):
+                # Missing snapshots with unusable jobs still count in overall coverage.
+                continue
+    policies.update(matches[0] for matches in matched.values() if len(matches) == 1)
+    return policies
 
 
 @dataclass(frozen=True)

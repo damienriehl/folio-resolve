@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from functools import partial
@@ -43,6 +44,7 @@ from folio_eval.verifier_collect import Runner
 from pydantic import TypeAdapter, ValidationError
 
 DEFAULT_TEMPLATE = Path(__file__).parent / "spanbench/h0/prompt_template_v2.md"
+RETIRED_TEMPLATE = DEFAULT_TEMPLATE.with_name("prompt_template_v1.md")
 DEFAULT_POLICY = Path(__file__).parent / "spanbench/policy_v1.json"
 POLICY_KEYS = (
     "repeated_mentions", "defined_terms", "billing_activities",
@@ -61,12 +63,28 @@ class _PolicyRule(SpanRecord):
     rule: Nonempty
 
 
-def _render_policy(template: str, allow_proposed: bool) -> tuple[str, dict[str, str]]:
+def _prepare_template(template: str, allow_proposed: bool) -> tuple[str, dict[str, str]]:
+    first_line, _, body = template.partition("\n")
+    declaration = re.fullmatch(r"<!-- prompt_template: (v[1-9][0-9]*) -->", first_line)
+    version = declaration[1] if declaration else None
+    if declaration:
+        template = body
+    if version == "v1" or template == RETIRED_TEMPLATE.read_text(encoding="utf-8"):
+        raise TaggingPolicyError(
+            "prompt_template_v1.md uses the retired offsets-based reply contract. "
+            "Select a quote-based prompt such as prompt_template_v2.md."
+        )
+    metadata = {"prompt_template_sha256": hashlib.sha256(template.encode("utf-8")).hexdigest()}
+    if version is not None:
+        metadata["prompt_template"] = version
+
     marker = "{tagging_policy}"
     if marker not in template:
-        return template, {"prompt_template": "v2"}
+        if version == "v3":
+            raise TaggingPolicyError("the v3 prompt requires exactly one tagging policy placeholder")
+        return template, metadata
     if template.count(marker) != 1:
-        raise TaggingPolicyError("the v3 prompt requires exactly one tagging policy placeholder")
+        raise TaggingPolicyError("the prompt requires exactly one tagging policy placeholder")
     try:
         raw = DEFAULT_POLICY.read_bytes()
         policy = TypeAdapter(dict[str, _PolicyRule]).validate_json(raw)
@@ -82,7 +100,7 @@ def _render_policy(template: str, allow_proposed: bool) -> tuple[str, dict[str, 
         )
     block = "\n".join(f"{key}: {policy[key].rule}" for key in POLICY_KEYS)
     return template.replace(marker, block), {
-        "prompt_template": "v3",
+        **metadata,
         "policy_sha256": hashlib.sha256(raw).hexdigest(),
         "policy_status": "proposed" if proposed else "approved",
     }
@@ -229,7 +247,7 @@ def run_panel(
     allow_proposed_policy: bool = False,
 ) -> None:
     collection_kinds = runner_collection_kinds(runners)
-    template, policy_metadata = _render_policy(template, allow_proposed_policy)
+    template, policy_metadata = _prepare_template(template, allow_proposed_policy)
     by_id = {doc.document_id: doc for doc in documents}
     if len(by_id) != len(documents):
         raise ValueError("duplicate document IDs")

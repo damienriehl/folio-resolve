@@ -7,10 +7,12 @@ import tomllib
 from collections import defaultdict
 from pathlib import Path
 
+import pytest
 from folio_eval.harness_version import (
     HARNESS_SOURCE_DIGESTS,
     HARNESS_VERSION,
     MIN_COLLECTION_EVIDENCE_VERSION,
+    require_supported_job_version,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,10 +31,22 @@ JOB_SOURCES = (
     "folio_eval/verifier_collect.py",
     "run_folio_lookup.py",
     "run_panel_tag.py",
+    "spanbench/h0/prompt_template_v1.md",
     "spanbench/h0/prompt_template_v2.md",
     "spanbench/h0/prompt_template_v3.md",
     "spanbench/policy_v1.json",
 )
+
+
+@pytest.mark.parametrize("version", [3, 4, 5])
+def test_review_jobs_accept_harness_versions_with_verified_reply_evidence(version):
+    require_supported_job_version("job", {"harness_version": version})
+
+
+@pytest.mark.parametrize("version", [2, 6])
+def test_review_jobs_refuse_versions_outside_the_supported_range(version):
+    with pytest.raises(ValueError, match="requires harness_version 3 through 5"):
+        require_supported_job_version("job", {"harness_version": version})
 
 
 def _lookup_versions(lock):

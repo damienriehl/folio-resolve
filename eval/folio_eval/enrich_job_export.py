@@ -66,7 +66,8 @@ def _review_source_fields(metadata: Mapping[str, Any]) -> dict[str, object]:
         "document_id": metadata["document_id"],
         "reply_completion": metadata.get("reply_completion", {}),
         **{
-            key: metadata[key] for key in ("prompt_template", "policy_sha256", "policy_status")
+            key: metadata[key]
+            for key in ("prompt_template", "prompt_template_sha256", "policy_sha256", "policy_status")
             if key in metadata
         },
     }
@@ -262,17 +263,24 @@ def enrich_job(
                 " / ".join(dict.fromkeys(reasons)),
             )
 
-        primary_sources = tag.sources
+        primary_reason = " / ".join(dict.fromkeys(primary_reasons))
         if tag.layer == "individual" and None in backups:
             # The app swaps a literal null for “No class”. Its nearest rendered
             # evidence field is the primary link's reason in the review queue.
+            other_reasons: list[str] = []
+            opposing_choices: list[str] = []
             for candidate in alternatives[None]:
-                names = f" ({', '.join(candidate.sources)})" if candidate.sources else ""
-                primary_reasons.append(f"No class{names} — {candidate.reason}")
-            primary_sources = tuple(dict.fromkeys((*primary_sources, *backups[None]["sources"])))
-        primary = _provenance(
-            tag.confidence, primary_sources, " / ".join(dict.fromkeys(primary_reasons)) or None,
-        )
+                opponents = sorted(set(candidate.sources) - set(tag.sources))
+                if opponents:
+                    opposing_choices.extend(f"{source} proposed no class: {candidate.reason}" for source in opponents)
+                else:
+                    other_reasons.append(f"No class alternative: {candidate.reason}")
+            primary_reason = " ".join(
+                sentence if sentence.endswith((".", "?", "!")) else f"{sentence}."
+                for sentence in dict.fromkeys((primary_reason, *other_reasons, *opposing_choices))
+                if sentence
+            )
+        primary = _provenance(tag.confidence, tag.sources, primary_reason or None)
 
         if tag.layer == "individual":
             link = class_link(tag, tag.concept, primary)
