@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 from functools import partial
 from pathlib import Path
 
@@ -11,11 +10,11 @@ from folio_eval.concept_card import concept_card
 from folio_eval.panel_tag import LookupClaudeRunner, LookupCodexRunner, lookup_workspace
 from folio_eval.resolve_labels import folio_cache_file
 from folio_eval.span_ontology import load_snapshot
-from folio_eval.span_schema import SpanAnnotation, SpanDocument
+from folio_eval.span_schema import SpanDocument
 from folio_eval.verdict_check import (
     check_verdicts,
+    load_review_exports,
     publish_verdict_check,
-    review_export_annotations,
 )
 from pydantic import TypeAdapter
 
@@ -50,16 +49,10 @@ def main() -> None:
     with lookup_workspace(args.ontology, args.output) as cwd:
         graph, digest = load_snapshot(cwd / "FOLIO.owl")
         lookup = partial(concept_card, graph)
-        verdicts: list[SpanAnnotation] = []
-        for path in args.verdicts:
-            try:
-                verdicts.extend(
-                    review_export_annotations(
-                        json.loads(path.read_bytes()), args.panel_jobs, by_id, digest,
-                    )
-                )
-            except (KeyError, OSError, TypeError, ValueError) as exc:
-                parser.error(f"{path} failed review validation ({exc})")
+        try:
+            verdicts = load_review_exports(args.verdicts, args.panel_jobs, by_id, digest)
+        except ValueError as exc:
+            parser.error(str(exc))
 
         def is_class(iri: str) -> bool:
             node = graph[iri]

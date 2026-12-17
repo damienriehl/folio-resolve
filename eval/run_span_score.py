@@ -11,7 +11,7 @@ from folio_eval.resolve_labels import folio_cache_file
 from folio_eval.span_ontology import has_definition, immediate_neighbors, load_snapshot
 from folio_eval.span_schema import SpanAnnotation, SpanDocument
 from folio_eval.span_score import score_passage_report, score_spans
-from folio_eval.verdict_check import review_export_annotations
+from folio_eval.verdict_check import load_review_exports
 from pydantic import TypeAdapter
 
 
@@ -52,17 +52,17 @@ def main() -> None:
         tag.quoted_text(by_id[tag.document_id])
     if args.gold:
         span_gold: list[SpanAnnotation] = []
-        for path in args.gold:
+        if args.gold_mode == "review":
             try:
-                payload = path.read_bytes()
-                rows = (
-                    review_export_annotations(json.loads(payload), args.panel_jobs, by_id, digest)
-                    if args.gold_mode == "review"
-                    else annotations.validate_json(payload)
-                )
-            except (KeyError, OSError, TypeError, ValueError) as exc:
-                parser.error(f"{path} failed gold validation ({exc})")
-            span_gold.extend(rows)
+                span_gold = load_review_exports(args.gold, args.panel_jobs, by_id, digest)
+            except ValueError as exc:
+                parser.error(str(exc))
+        else:
+            for path in args.gold:
+                try:
+                    span_gold.extend(annotations.validate_json(path.read_bytes()))
+                except (KeyError, OSError, TypeError, ValueError) as exc:
+                    parser.error(f"{path} failed gold validation ({exc})")
         report = score_spans(
             predicted,
             span_gold,

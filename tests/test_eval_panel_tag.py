@@ -575,12 +575,21 @@ def test_cli_inline_is_tool_free_and_restricts_tags_and_rejections(
             '{"type":"item.completed","item":{"type":"agent_message","text":"{\\"tags\\":[]}"}}\n'
             '{"type":"turn.completed"}',
         ),
+        (
+            "codex",
+            '{"type":"turn.started"}\n{"type":"turn.failed"}\n'
+            '{"type":"item.completed","item":{"type":"agent_message","text":"{\\"tags\\":[]}"}}\n'
+            '{"type":"turn.started"}\n'
+            '{"type":"item.completed","item":{"type":"agent_message","text":"{\\"tags\\":[]}"}}\n'
+            '{"type":"turn.completed"}',
+        ),
     ],
     ids=[
         "null-event", "null-item", "non-string-answer", "non-object-response",
         "codex-decoder-recursion", "claude-decoder-recursion", "list-error-flag",
         "null-error-flag", "numeric-error-flag", "failed-turn-stale-answer",
         "completed-turn-stale-answer", "message-after-failed-turn",
+        "stray-message-before-valid-turn",
     ],
 )
 def test_malformed_provider_envelope_is_retryable(tmp_path, monkeypatch, provider, malformed):
@@ -789,11 +798,13 @@ def test_failed_first_job_sync_leaves_no_visible_job(tmp_path, monkeypatch):
         (True, "", True), (True, "invalid", False), (True, "missing", False), (False, "", True),
         (False, "after-rename", False), (True, "after-rename", False),
         (True, "preexisting", False),
+        (False, "legacy-after-rename", False),
     ],
     ids=[
         "finish-replacement", "restore-on-invalid-stage", "restore-on-missing-stage", "finish-first",
         "restore-first-on-recovery-sync-failure", "restore-prior-on-recovery-sync-failure",
         "keep-preexisting-replacement-on-recovery-sync-failure",
+        "remove-legacy-first-replacement-on-recovery-sync-failure",
     ],
 )
 def test_panel_startup_recovers_interrupted_publication(
@@ -841,8 +852,13 @@ replace = Path.replace
 
 def interrupt(path, destination):
     if destination == output / "jobs" / name:
-        if damage == "after-rename":
+        if damage in ("after-rename", "legacy-after-rename"):
             replace(path, destination)
+        if damage == "legacy-after-rename":
+            record = output / panel.PUBLICATION_RECORD
+            payload = json.loads(record.read_text())
+            del payload["had_current"]
+            record.write_text(json.dumps(payload))
         if damage == "invalid":
             payload = json.loads(path.read_text())
             payload["cache"]["job"]["status"] = "truncated"
@@ -868,7 +884,7 @@ panel._publish_job(output, "doc-0", job)
         check=False,
     )
     assert interrupted.returncode == 73
-    recovery_sync_failure = damage in {"after-rename", "preexisting"}
+    recovery_sync_failure = damage in {"after-rename", "preexisting", "legacy-after-rename"}
     assert sorted(path.name for path in jobs.glob("*.json")) == (
         [new_name] if recovery_sync_failure else []
     )

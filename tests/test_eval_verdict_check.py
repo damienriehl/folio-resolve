@@ -13,6 +13,7 @@ from folio_eval.concept_card import ConceptCard
 from folio_eval.enrich_job_export import enrich_job, job_content_id
 from folio_eval.panel_tag import PLACEMENT_VERSION
 from folio_eval.span_schema import LineageStep, RejectedCandidate, SpanAnnotation, SpanDocument
+from folio_eval.span_score import score_spans
 from folio_eval.verdict_check import (
     VerdictQuestion,
     check_verdicts,
@@ -28,7 +29,7 @@ HASH = "a" * 64
 
 
 def card(iri):
-    return ConceptCard(iri, iri.title(), "A legal claim.", (), None, (), (), (), ())
+    return ConceptCard(iri, iri.rsplit("/", 1)[-1].title(), "A legal claim.", (), None, (), (), (), ())
 
 
 def tag(*, concept="claim", start=0, end=5, action="confirmed", final=None, agreed=False):
@@ -198,11 +199,13 @@ def test_distinct_phrases_cannot_be_reported_as_one_inconsistency(tmp_path):
     assert check([tag(), tag(concept="petition", start=6, end=13)], runner, tmp_path) == ()
 
 
-def test_native_review_export_recovers_original_votes_and_ignores_rejected_final_iri(tmp_path):
-    from folio_eval.enrich_job_export import enrich_job
-    from folio_eval.verdict_check import review_export_annotations
-
-    originals = [tag(agreed=True), tag(concept="petitioner", start=15, end=20, agreed=True)]
+def test_native_review_export_recovers_original_votes_and_clears_rejected_final_iri(tmp_path):
+    originals = [
+        tag(agreed=True).model_copy(
+            update={"rejected_candidates": (RejectedCandidate(concept="petition", reason="Backup"),)}
+        ),
+        tag(concept="petitioner", start=15, end=20, agreed=True),
+    ]
     panel_job = enrich_job(DOC, originals, card, ontology_sha256=HASH, is_class=lambda _: True)
     job_file = tmp_path / f"{panel_job['cache']['jobId']}.json"
     job_file.write_text(json.dumps(panel_job))
@@ -220,7 +223,7 @@ def test_native_review_export_recovers_original_votes_and_ignores_rejected_final
                 "final_concept_iri": iri,
                 "final_concept_label": iri.title(),
                 "reviewer_verdict": verdict,
-                "original_record": {"primary": row["concepts"][0], "backups": []},
+                "original_record": {"primary": row["concepts"][0], "backups": row["concepts"][1:]},
             }
             for row, iri, verdict in zip(
                 job["result"]["annotations"],
@@ -249,21 +252,7 @@ def test_native_review_exports_load_both_current_and_superseded_jobs(tmp_path):
     def publish_panel_export(original):
         panel_job = enrich_job(DOC, [original], card, ontology_sha256=HASH, is_class=lambda _: True)
         _publish_job(tmp_path, DOC.document_id, panel_job)
-        job = panel_job["cache"]["job"]
-        (row,) = job["result"]["annotations"]
-        return {
-            "job_id": job["id"],
-            "document_id": DOC.document_id,
-            "tags": [{
-                "job_id": job["id"],
-                "document_id": DOC.document_id,
-                "tag_id": row["id"],
-                "span": row["span"],
-                "layer": "class",
-                "final_concept_iri": "claim",
-                "reviewer_verdict": "confirmed",
-            }],
-        }
+        return native_export(DOC, panel_job)
 
     documents = {DOC.document_id: DOC}
     partial_export = publish_panel_export(tag())
@@ -293,11 +282,209 @@ def native_export(document, job):
                 "span": row["span"],
                 "layer": "class",
                 "final_concept_iri": row["concepts"][0]["folio_iri"],
+                "final_concept_label": row["concepts"][0]["folio_label"],
                 "reviewer_verdict": "confirmed",
+                "original_record": {
+                    "primary": row["concepts"][0].copy(),
+                    "backups": [candidate.copy() for candidate in row["concepts"][1:]],
+                },
             }
             for row in job["cache"]["job"]["result"]["annotations"]
         ],
     }
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("missing-original", "original_record"),
+        ("rebound-legacy", "original_record does not match"),
+        ("changed-label", "original_record does not match"),
+        ("missing-backup", "original_record does not match"),
+        ("invented-swap", "final concept"),
+        ("rejected-backup", "final concept"),
+        ("unreviewed-unknown", "final concept"),
+        ("wrong-final-label", "final concept"),
+        ("missing-final", "final concept"),
+    ],
+)
+def test_native_review_refuses_changed_candidates(tmp_path, case, message):
+    original = tag().model_copy(
+        update={"rejected_candidates": (RejectedCandidate(concept="petition", reason="Backup"),)}
+    )
+    panel_job = enrich_job(DOC, [original], card, ontology_sha256=HASH, is_class=lambda _: True)
+    export = native_export(DOC, panel_job)
+    (tmp_path / f"{export['job_id']}.json").write_text(json.dumps(panel_job))
+    (row,) = export["tags"]
+    if case == "missing-original":
+        del row["original_record"]
+    elif case == "rebound-legacy":
+        legacy = enrich_job(
+            DOC, [original], lambda iri: card("former-backup") if iri == "petition" else card(iri),
+            ontology_sha256=HASH, is_class=lambda _: True,
+        )
+        cache = legacy["cache"]
+        job = cache["job"]
+        job["result"]["metadata"]["placement_version"] = PLACEMENT_VERSION - 1
+        job.pop("id")
+        job["id"] = cache["jobId"] = job_content_id(job)
+        stale = native_export(DOC, legacy)
+        assert stale["job_id"] != export["job_id"]
+        assert stale["tags"][0]["tag_id"] == row["tag_id"]
+        stale["job_id"] = stale["tags"][0]["job_id"] = export["job_id"]
+        export = stale
+    elif case == "changed-label":
+        row["original_record"]["primary"]["folio_label"] = "A different claim"
+    elif case == "missing-backup":
+        row["original_record"]["backups"].clear()
+    else:
+        action, iri, label = {
+            "invented-swap": ("swapped", "unlisted", "Unlisted"),
+            "rejected-backup": ("rejected", "petition", "Petition"),
+            "unreviewed-unknown": ("unreviewed", "unlisted", "Unlisted"),
+            "wrong-final-label": ("confirmed", "claim", "Not the claim label"),
+            "missing-final": ("confirmed", None, None),
+        }[case]
+        row.update(reviewer_verdict=action, final_concept_iri=iri, final_concept_label=label)
+
+    with pytest.raises(ValueError, match=message):
+        review_export_annotations(export, tmp_path, {DOC.document_id: DOC}, HASH)
+
+
+@pytest.mark.parametrize(
+    ("word", "chosen", "action", "final"),
+    [("swapped", "claim", "confirmed", "claim"), ("unreviewed", "petition", "unreviewed", None)],
+)
+def test_review_derives_action_from_candidate_without_promoting_unreviewed(
+    tmp_path, word, chosen, action, final,
+):
+    original = tag().model_copy(
+        update={"rejected_candidates": (
+            RejectedCandidate(concept="petition", reason="First backup"),
+            RejectedCandidate(concept="motion", reason="Second backup"),
+        )}
+    )
+    panel_job = enrich_job(DOC, [original], card, ontology_sha256=HASH, is_class=lambda _: True)
+    export = native_export(DOC, panel_job)
+    (tmp_path / f"{export['job_id']}.json").write_text(json.dumps(panel_job))
+    (row,) = export["tags"]
+    row.update(reviewer_verdict=word, final_concept_iri=chosen, final_concept_label=chosen.title())
+    row["original_record"]["backups"].reverse()
+    row["original_record"]["primary"]["reason"] = "UI-only metadata"
+
+    (reviewed,) = review_export_annotations(export, tmp_path, {DOC.document_id: DOC}, HASH)
+    assert reviewed.reviewer_verdict == action
+    assert reviewed.final_concept == final
+
+
+@pytest.mark.parametrize("cli_name", ["run_span_score", "run_verdict_check"])
+@pytest.mark.parametrize("archived", [False, True], ids=["same-job", "archived-and-current"])
+def test_review_clis_refuse_multiple_snapshots_for_one_document(
+    tmp_path, monkeypatch, capsys, cli_name, archived,
+):
+    from importlib import import_module
+
+    from run_panel_tag import _publish_job
+
+    cli = import_module(cli_name)
+    panel_job = enrich_job(DOC, [tag()], card, ontology_sha256=HASH, is_class=lambda _: True)
+    _publish_job(tmp_path, DOC.document_id, panel_job)
+    confirmed = native_export(DOC, panel_job)
+    if archived:
+        panel_job = enrich_job(
+            DOC, [tag(agreed=True)], card, ontology_sha256=HASH, is_class=lambda _: True,
+        )
+        _publish_job(tmp_path, DOC.document_id, panel_job)
+        assert (tmp_path / "superseded" / f"{confirmed['job_id']}.json").is_file()
+    rejected = native_export(DOC, panel_job)
+    rejected["tags"][0]["reviewer_verdict"] = "rejected"
+
+    def save(filename, payload):
+        path = tmp_path / filename
+        path.write_text(json.dumps(payload))
+        return str(path)
+
+    files = [save("confirmed.json", confirmed), save("rejected.json", rejected)]
+    argv = [
+        cli_name, "--documents", save("documents.json", [DOC.model_dump(mode="json")]),
+        "--panel-jobs", str(tmp_path / "jobs"),
+    ]
+    if cli_name == "run_span_score":
+        argv += [
+            "--gold-mode", "review", "--gold", *files,
+            "--predictions", save("predictions.json", [tag().model_dump(mode="json")]),
+        ]
+        monkeypatch.setattr(cli, "has_definition", lambda *_: True)
+        monkeypatch.setattr(cli, "immediate_neighbors", lambda *_: set())
+    else:
+        ontology = tmp_path / "ontology.owl"
+        ontology.touch()
+        argv += [
+            "--verdicts", *files, "--output", str(tmp_path / "verdicts"),
+            "--runner", "codex", "--model", "fake", "--ontology", str(ontology),
+        ]
+        monkeypatch.setattr(
+            cli, "check_verdicts", lambda *_, **__: pytest.fail("duplicate snapshots reached checking"),
+        )
+    monkeypatch.setattr(cli, "load_snapshot", lambda _: (None, HASH))
+    monkeypatch.setattr(sys, "argv", argv)
+
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+    assert error.value.code == 2
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert all(
+        part in captured.err
+        for part in ("multiple review snapshots", DOC.document_id, *files)
+    )
+
+
+def panel_job_for_native_review():
+    base = "https://example.org/spanbench/"
+    tags = [
+        tag(concept=base + "claim", action="unreviewed").model_copy(
+            update={"rejected_candidates": (
+                RejectedCandidate(concept=base + "petition", reason="Backup"),
+            )}
+        ),
+        tag(concept=base + "claims", action="unreviewed").model_copy(update={"layer": "property"}),
+        tag(concept=base + "person", action="unreviewed", start=15, end=20).model_copy(
+            update={"layer": "individual"}
+        ),
+    ]
+    return enrich_job(
+        DOC, tags, card, ontology_sha256=HASH, is_class=lambda _: True,
+        review_set=f"Span benchmark · {DOC.document_id}",
+    )
+
+
+def test_panel_job_promote_then_confirm_native_export_scores_promoted_concept(tmp_path):
+    from run_panel_tag import _publish_job
+
+    _publish_job(tmp_path, DOC.document_id, panel_job_for_native_review())
+    # Captured from folio-enrich f6de313's review-set seed, promote, confirm, and review-export routes.
+    fixture = Path(__file__).parent / "fixtures/spanbench/promote_then_confirm_review.json"
+    export = json.loads(fixture.read_bytes())
+    claim = "https://example.org/spanbench/claim"
+    petition = "https://example.org/spanbench/petition"
+    assert export["tags"][0]["reviewer_verdict"] == "confirmed"
+    assert export["tags"][0]["final_concept_iri"] == petition
+    swapped, prop, individual = review_export_annotations(
+        export, tmp_path / "jobs", {DOC.document_id: DOC}, HASH,
+    )
+    assert (swapped.reviewer_verdict, swapped.concept, swapped.final_concept) == (
+        "swapped", claim, petition,
+    )
+    assert prop.reviewer_verdict == individual.reviewer_verdict == "unreviewed"
+    predictions = [tag(concept=petition), prop, individual]
+    report = score_spans(
+        predictions, [swapped, prop, individual], [DOC],
+        neighbors=lambda _: set(), has_definition=lambda _: True, gold_mode="review",
+    )
+    assert report.strict.to_json()["overall"]["tp"] == 1
+    assert report.strict.to_json()["overall"]["fn"] == 0
+    assert report.strict.to_json()["overall"]["fp"] == 2
 
 
 @pytest.mark.parametrize(
@@ -475,7 +662,7 @@ def test_review_export_started_in_archive_finds_job_moved_during_lookup(tmp_path
     assert destination.is_file()
 
 
-@pytest.mark.parametrize("import_dir", ["jobs", "superseded"])
+@pytest.mark.parametrize("import_dir", ["jobs", "superseded", "panel-jobs"])
 def test_review_export_waits_for_panel_writer_after_archive(tmp_path, import_dir):
     from run_panel_tag import _publish_job
 
@@ -485,6 +672,8 @@ def test_review_export_waits_for_panel_writer_after_archive(tmp_path, import_dir
     )
     export = native_export(DOC, prior)
     _publish_job(tmp_path, DOC.document_id, prior)
+    if import_dir == "panel-jobs":
+        (tmp_path / import_dir).symlink_to("jobs", target_is_directory=True)
     candidate = tmp_path / "candidate.json"
     candidate.write_text(json.dumps(replacement))
     script = r"""
@@ -578,6 +767,17 @@ def test_independent_questions_keep_job_id_when_provider_reverses_order(tmp_path
     assert first["job_ids"] == reversed_report["job_ids"]
 
 
+def test_duplicate_questions_choose_a_reason_independent_of_provider_order(tmp_path):
+    questions = [
+        {"kind": "definition_conflict", "ids": ["v1"], "reason": "Check the claim."},
+        {"kind": "definition_conflict", "ids": ["v1"], "reason": "Assess the definition."},
+    ]
+    first = publish([tag()], FakeRunner(questions), tmp_path / "first")
+    reversed_report = publish([tag()], FakeRunner(questions[::-1]), tmp_path / "reversed")
+    assert first == reversed_report
+    assert [question["reason"] for question in first["questions"]] == ["Assess the definition."]
+
+
 def test_overlapping_questions_keep_report_and_jobs_when_provider_reverses_order(tmp_path):
     questions = [
         {"kind": "definition_conflict", "ids": ["v1"], "reason": "Check the first claim."},
@@ -657,7 +857,9 @@ def test_astral_before_span_round_trips_through_review_offsets(tmp_path):
                 "span": span,
                 "layer": "class",
                 "final_concept_iri": "claim",
+                "final_concept_label": "Claim",
                 "reviewer_verdict": "confirmed",
+                "original_record": {"primary": row["concepts"][0], "backups": []},
             }
         ],
     }

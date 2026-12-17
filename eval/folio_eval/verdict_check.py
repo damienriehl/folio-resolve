@@ -5,15 +5,15 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from .concept_card import ConceptCard
 from .enrich_job_export import (
@@ -39,6 +39,11 @@ from .verifier_collect import Runner
 
 QuestionKind = Literal["agreed_override", "inconsistent_phrase", "definition_conflict"]
 SENTENCE_BREAK = re.compile(r"(?<=[.!?])[ \t]+|\n+")
+_JOB_COLLECTIONS: dict[Layer, str] = {
+    "class": "annotations",
+    "property": "properties",
+    "individual": "individuals",
+}
 
 
 class _ProposedQuestion(SpanRecord):
@@ -52,9 +57,21 @@ class _Reply(SpanRecord):
 
 
 class _ExportSpan(BaseModel):
-    start: int
-    end: int
+    start: int = Field(strict=True)
+    end: int = Field(strict=True)
     text: str
+
+
+class _CandidateIdentity(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    folio_iri: str = Field(min_length=1)
+    folio_label: str = Field(min_length=1)
+
+
+class _OriginalRecord(BaseModel):
+    primary: _CandidateIdentity
+    backups: tuple[_CandidateIdentity, ...]
 
 
 class _ExportTag(BaseModel):
@@ -63,8 +80,10 @@ class _ExportTag(BaseModel):
     tag_id: UUID
     span: _ExportSpan
     layer: Layer
-    final_concept_iri: Nonempty | None
+    final_concept_iri: str | None
+    final_concept_label: str | None = None
     reviewer_verdict: VerdictAction
+    original_record: _OriginalRecord
 
 
 class _ReviewExport(BaseModel):
@@ -74,6 +93,7 @@ class _ReviewExport(BaseModel):
 
 
 def _read_panel_job(panel_jobs: Path, filename: str) -> bytes:
+    panel_jobs = panel_jobs.resolve()
     if panel_jobs.name not in {"jobs", "superseded"}:
         return (panel_jobs / filename).read_bytes()
     output = panel_jobs.parent
@@ -84,27 +104,61 @@ def _read_panel_job(panel_jobs: Path, filename: str) -> bytes:
             return (output / "superseded" / filename).read_bytes()
 
 
-def review_export_annotations(
-    payload: object,
-    panel_jobs: Path | None,
-    documents: Mapping[str, SpanDocument],
-    ontology_sha256: str,
-) -> list[SpanAnnotation]:
-    """Bind a folio-enrich review export to its original panel job and document."""
+def _parse_review_export(payload: object) -> _ReviewExport:
     if isinstance(payload, list):
         raise ValueError(
             "Review rows have no original job ID to verify placements. "
             "Rerun the original panel with --relocate and re-export a native review."
         )
+    return _ReviewExport.model_validate(payload)
+
+
+def _original_record(layer: Layer, tag: Mapping[str, Any]) -> _OriginalRecord:
+    if layer == "class":
+        primary, *backups = tag["concepts"]
+    else:
+        primary = tag if layer == "property" else tag["class_links"][0]
+        backups = tag["alternates"]
+    return _OriginalRecord.model_validate({"primary": primary, "backups": backups})
+
+
+def _effective_verdict(
+    row: _ExportTag, expected: _OriginalRecord,
+) -> tuple[VerdictAction, str | None]:
+    supplied = row.original_record
+    if supplied.primary != expected.primary or Counter(supplied.backups) != Counter(expected.backups):
+        raise ValueError(f"original_record does not match original panel tag {row.tag_id}")
+
+    allowed = (expected.primary,) if row.reviewer_verdict == "rejected" else (
+        expected.primary, *expected.backups,
+    )
+    final = row.final_concept_iri
+    if not any(
+        final == candidate.folio_iri
+        and (row.final_concept_label is None or row.final_concept_label == candidate.folio_label)
+        for candidate in allowed
+    ):
+        raise ValueError(f"invalid final concept for original panel tag {row.tag_id}")
+    if row.reviewer_verdict in ("rejected", "unreviewed"):
+        return row.reviewer_verdict, None
+    return ("confirmed" if final == expected.primary.folio_iri else "swapped"), final
+
+
+def _bind_review_export(
+    export: _ReviewExport,
+    panel_jobs: Path | None,
+    documents: Mapping[str, SpanDocument],
+    ontology_sha256: str,
+) -> list[SpanAnnotation]:
     if panel_jobs is None:
         raise ValueError("supply --panel-jobs for native folio-enrich review exports")
-    export = _ReviewExport.model_validate(payload)
     try:
         cache = json.loads(_read_panel_job(panel_jobs, f"{export.job_id}.json"))["cache"]
     except FileNotFoundError as exc:
         raise ValueError(f"original panel job {export.job_id} not found under {panel_jobs}") from exc
     job = cache["job"]
-    metadata = job["result"].get("metadata", {})
+    result = job["result"]
+    metadata = result.get("metadata", {})
     require_current_placement_version(str(export.job_id), metadata)
     document = documents.get(export.document_id)
     if document is None:
@@ -116,12 +170,19 @@ def review_export_annotations(
         or job_content_id({key: value for key, value in job.items() if key != "id"}) != job_id
         or metadata["document_id"] != document.document_id
         or metadata["ontology_sha256"] != ontology_sha256
-        or job["result"]["canonical_text"]["full_text"] != document.text
+        or result["canonical_text"]["full_text"] != document.text
     ):
         raise ValueError(f"panel job input changed for {document.document_id}")
+    if "questioned_verdicts" in metadata:
+        raise ValueError(f"job {job_id} is a verdict-check job. Supply the original panel job.")
     originals = {
         enrich_tag_id(job["review_set"], tag.key): tag
         for tag in TypeAdapter(list[SpanAnnotation]).validate_python(metadata["span_annotations"])
+    }
+    job_rows = {
+        (layer, tag["id"]): tag
+        for layer, collection in _JOB_COLLECTIONS.items()
+        for tag in result[collection]
     }
     offsets = (
         {offset: index for index, offset in enumerate(utf16_offsets(document.text))}
@@ -133,34 +194,77 @@ def review_export_annotations(
     for row in export.tags:
         tag_id = str(row.tag_id)
         original = originals.get(tag_id)
+        job_row = job_rows.get((row.layer, tag_id))
         start, end = row.span.start, row.span.end
         if offsets is not None:
             start, end = offsets.get(start, -1), offsets.get(end, -1)
         if (
             original is None
+            or job_row is None
             or tag_id in seen
             or row.job_id != export.job_id
             or row.document_id != export.document_id
             or row.layer != original.layer
+            or row.span != _ExportSpan.model_validate(job_row["span"])
             or (start, end) != (original.start, original.end)
             or row.span.text != original.quoted_text(document)
         ):
             raise ValueError(f"review export does not match original panel tag {tag_id}")
         seen.add(tag_id)
-        final = row.final_concept_iri
-        if row.reviewer_verdict == "rejected":
-            final = None
+        expected = _original_record(row.layer, job_row)
+        if expected.primary.folio_iri != original.concept:
+            raise ValueError(f"panel job has conflicting primary candidates for tag {tag_id}")
+        action, final = _effective_verdict(row, expected)
         verdicts.append(
             SpanAnnotation.model_validate(
                 {
                     **original.model_dump(),
-                    "reviewer_verdict": row.reviewer_verdict,
+                    "reviewer_verdict": action,
                     "final_concept": final,
                 }
             )
         )
     if seen != originals.keys():
         raise ValueError(f"review export is missing panel tags from {document.document_id}")
+    return verdicts
+
+
+def review_export_annotations(
+    payload: object,
+    panel_jobs: Path | None,
+    documents: Mapping[str, SpanDocument],
+    ontology_sha256: str,
+) -> list[SpanAnnotation]:
+    """Bind a folio-enrich review export to its original panel job and document."""
+    return _bind_review_export(_parse_review_export(payload), panel_jobs, documents, ontology_sha256)
+
+
+def load_review_exports(
+    paths: Sequence[Path],
+    panel_jobs: Path | None,
+    documents: Mapping[str, SpanDocument],
+    ontology_sha256: str,
+) -> list[SpanAnnotation]:
+    """Read at most one native review snapshot per document, including empty snapshots."""
+    snapshots: dict[str, tuple[Path, _ReviewExport]] = {}
+    for path in paths:
+        try:
+            export = _parse_review_export(json.loads(path.read_bytes()))
+        except (OSError, RecursionError, ValueError) as exc:
+            raise ValueError(f"{path} failed review validation ({exc})") from exc
+        if export.document_id in snapshots:
+            prior_path, prior = snapshots[export.document_id]
+            raise ValueError(
+                f"multiple review snapshots for {export.document_id}: "
+                f"{prior_path} (job {prior.job_id}) and {path} (job {export.job_id})"
+            )
+        snapshots[export.document_id] = (path, export)
+    verdicts: list[SpanAnnotation] = []
+    for path, export in snapshots.values():
+        try:
+            verdicts.extend(_bind_review_export(export, panel_jobs, documents, ontology_sha256))
+        except (IndexError, KeyError, OSError, RecursionError, TypeError, ValueError) as exc:
+            raise ValueError(f"{path} failed review validation ({exc})") from exc
     return verdicts
 
 
@@ -308,7 +412,7 @@ def check_verdicts(
     )
     reply = _Reply.model_validate_json(runner(prompt, cwd).events)
     recorded: set[tuple[str, tuple[str, ...]]] = set()
-    for proposed in reply.questions:
+    for proposed in sorted(reply.questions, key=lambda question: question.reason):
         handles = tuple(sorted(proposed.ids))
         key = proposed.kind, handles
         if key in recorded:

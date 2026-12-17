@@ -88,8 +88,8 @@ def _recover_publication(output: Path) -> None:
     current = jobs / pending["replacement"]
     staged = jobs / STAGED_JOB
     replacement_visible = current.exists()
-    # Older records cannot distinguish a pre-existing job from one just renamed.
-    had_current = pending.get("had_current", replacement_visible)
+    # A legacy first publication could only record a replacement that was new.
+    had_current = pending.get("had_current", replacement_visible and bool(predecessors))
     if any((jobs / name).exists() for name in predecessors) or not (
         replacement_visible or _valid_staged_job(staged, current.stem, pending["document_id"])
     ):
