@@ -170,3 +170,17 @@ def test_review_export_gold_excludes_untouched_and_rejected_rows():
     )
     assert adjudicated.strict.overall == Counts(tp=2, fp=2)
     assert score_spans([untouched], [untouched], [DOC], **kwargs).strict.overall == Counts(tp=1)
+
+
+@pytest.mark.parametrize("mismatched_side", ["prediction", "gold"])
+def test_span_score_validates_any_supplied_quote_against_document(mismatched_side):
+    document = DOC.model_copy(update={"text": "Claim"})
+    predicted = tag(end=5).model_copy(update={"text": "Claim"})
+    gold = tag(end=5)
+    assert score([predicted], [gold], [document]).strict.overall == Counts(tp=1)
+    wrong = predicted.model_copy(update={"text": "Other"})
+    with pytest.raises(ValueError, match="quote"):
+        if mismatched_side == "prediction":
+            score([wrong], [gold], [document])
+        else:
+            score([predicted], [wrong], [document])

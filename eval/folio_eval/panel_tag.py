@@ -12,7 +12,6 @@ import shlex
 import subprocess
 import sys
 import tempfile
-import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -20,7 +19,7 @@ from functools import cached_property
 from itertools import islice, product
 from pathlib import Path
 from textwrap import shorten
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
 from pydantic import Field, ValidationError
 
@@ -46,7 +45,7 @@ ENV = "/usr/bin/env"
 ConceptExists = Callable[[str, Layer], bool]
 NarrativeSources = Mapping[str, Sequence[tuple[int, int]]]
 LookupMode = Literal["mcp", "inline"]
-_LocationFailure = Literal["unlocatable", "ambiguous"]
+_LocationFailure = Literal["unlocatable", "ambiguous", "boundary"]
 _WHITESPACE = re.compile(r"\s+")
 _WORD = re.compile(r"\w+(?:[\u2019'-]\w+)*")
 INLINE_CANDIDATE_LIMIT = 128
@@ -77,6 +76,7 @@ def inline_candidates(
     *,
     limit: int = INLINE_CANDIDATE_LIMIT,
     preserve_edge_punctuation: bool = True,
+    include_punctuation_only: bool = True,
 ) -> tuple[InlineCandidate, ...]:
     """Rank by matched phrase length, matching case, first occurrence, and IRI."""
     from .concept_card import concept_card
@@ -109,6 +109,22 @@ def inline_candidates(
                     rank = (-length, not case_matches, start)
                     if iri not in best or rank < best[iri]:
                         best[iri] = rank
+    if include_punctuation_only:
+        # Labels without words can only occur in the gaps between word matches.
+        gap_starts = [0, *(word.end() for word in words)]
+        gap_ends = [*(word.start() for word in words), len(text)]
+        for lo, hi in zip(gap_starts, gap_ends, strict=True):
+            gap, offsets = _normalize_with_offsets(text[lo:hi])
+            for i, char in enumerate(gap):
+                if char == " ":
+                    continue
+                for j in range(i, min(i + labels.max_label_length, len(gap))):
+                    if gap[j] == " ":
+                        continue
+                    for iri, case_matches in labels.matches(gap[i : j + 1]):
+                        rank = (0, not case_matches, lo + offsets[i])
+                        if iri not in best or rank < best[iri]:
+                            best[iri] = rank
     graph = labels.graph
     return tuple(
         InlineCandidate(
@@ -160,33 +176,21 @@ class _Proposal(SpanRecord):
     error: object = None
 
 
-def _word_character(char: str) -> bool:
-    return char.isalnum() or char == "_" or unicodedata.category(char).startswith("M")
+def _normalize_with_offsets(text: str) -> tuple[str, list[int]]:
+    pieces: list[str] = []
+    offsets: list[int] = []
+    end = 0
+    for run in _WHITESPACE.finditer(text):
+        pieces.extend((text[end : run.start()], " "))
+        offsets.extend(range(end, run.start() + 1))
+        end = run.end()
+    pieces.append(text[end:])
+    offsets.extend(range(end, len(text)))
+    return "".join(pieces), offsets
 
 
-def _quote_matches(
-    text: str, before: str, quote: str, after: str
-) -> Iterator[tuple[int, int]]:
-    phrase = before + quote + after
-    edge_starts_word = _word_character(quote[0])
-    edge_ends_word = _word_character(quote[-1])
-    match = text.find(phrase)
-    while match != -1:
-        start = match + len(before)
-        end = start + len(quote)
-        if not (
-            (edge_starts_word and start > 0 and _word_character(text[start - 1]))
-            or (edge_ends_word and end < len(text) and _word_character(text[end]))
-        ):
-            yield start, end
-        match = text.find(phrase, match + 1)
-
-
-def _unique_match(matches: Iterator[tuple[int, int]]) -> tuple[int, int] | _LocationFailure:
-    first = next(matches, None)
-    if first is None:
-        return "unlocatable"
-    return first if next(matches, None) is None else "ambiguous"
+def _letter_or_digit(char: str) -> bool:
+    return char.isalpha() or char.isdigit()
 
 
 @dataclass(frozen=True)
@@ -195,50 +199,53 @@ class _SpanLocator:
 
     @cached_property
     def normalized(self) -> tuple[str, list[int]]:
-        # Map each normalized character boundary back to a source code-point offset.
-        offsets: list[int] = []
-        end = 0
-        for run in _WHITESPACE.finditer(self.text):
-            offsets.extend(range(end, run.start() + 1))
-            end = run.end()
-        offsets.extend(range(end, len(self.text) + 1))
-        return _WHITESPACE.sub(" ", self.text), offsets
+        return _normalize_with_offsets(self.text)
 
     def locate(self, tag: _ProposedTag) -> tuple[int, int] | _LocationFailure:
-        if not tag.quote.strip():
+        quote = _WHITESPACE.sub(" ", tag.quote).strip()
+        if not quote:
             return "unlocatable"
 
-        before, quote, after = (
-            _WHITESPACE.sub(" ", part) for part in (tag.before, tag.quote, tag.after)
-        )
+        contexts = [("", "")]
         if tag.before or tag.after:
-            exact = _unique_match(_quote_matches(self.text, tag.before, tag.quote, tag.after))
-            if exact != "unlocatable":
-                return exact
-            contextual = _unique_match(self._normalized_matches(before, quote, after))
-            if contextual != "unlocatable":
-                return contextual
+            # Whitespace trimmed from either quote edge still separates it from supplied context.
+            before = (
+                _WHITESPACE.sub(" ", tag.before + (" " if tag.quote[0].isspace() else ""))
+                if tag.before
+                else ""
+            )
+            after = (
+                _WHITESPACE.sub(" ", (" " if tag.quote[-1].isspace() else "") + tag.after)
+                if tag.after
+                else ""
+            )
+            contexts.insert(0, (before, after))
 
-        return _unique_match(self._normalized_matches("", quote, ""))
-
-    def _normalized_matches(
-        self, before: str, quote: str, after: str
-    ) -> Iterator[tuple[int, int]]:
         text, offsets = self.normalized
-        leading_space = quote.startswith(" ")
-        trailing_space = quote.endswith(" ")
-        shared_start = before.endswith(" ") and leading_space
-        shared_end = after.startswith(" ") and trailing_space
-        for start, end in _quote_matches(
-            text, before[:-1] if shared_start else before, quote, after[1:] if shared_end else after
-        ):
-            # Use only the whitespace next to the quote's content. If the context
-            # also needs a space, the source run must have room for both.
-            lo = offsets[start + 1] - 1 if leading_space else offsets[start]
-            hi = offsets[end - 1] + 1 if trailing_space else offsets[end]
-            if (shared_start and lo == offsets[start]) or (shared_end and hi == offsets[end]):
+        left_word = _letter_or_digit(quote[0])
+        right_word = _letter_or_digit(quote[-1])
+        for before, after in contexts:
+            phrase = before + quote + after
+            match = text.find(phrase)
+            if match == -1:
                 continue
-            yield lo, hi
+            accepted = None
+            while match != -1:
+                start = match + len(before)
+                end = start + len(quote)
+                if not (
+                    (left_word and start > 0 and _letter_or_digit(text[start - 1]))
+                    or (right_word and end < len(text) and _letter_or_digit(text[end]))
+                ):
+                    if accepted is not None:
+                        return "ambiguous"
+                    accepted = (offsets[start], offsets[end - 1] + 1)
+                match = text.find(phrase, match + 1)
+            if accepted is not None:
+                return accepted
+            if before or after:
+                return "boundary"
+        return "unlocatable"
 
 
 class PanelReply(SpanRecord):
@@ -249,6 +256,7 @@ class PanelReply(SpanRecord):
     tags_returned: int = 0
     dropped_unlocatable: int = 0
     dropped_ambiguous: int = 0
+    dropped_boundary: int = 0
     dropped_unknown_concept: int = 0
     dropped_outside_narrative: int = 0
     dropped_outside_candidates: int = 0
@@ -264,6 +272,7 @@ class PanelReply(SpanRecord):
             "located": len(self.tags),
             "dropped_unlocatable": self.dropped_unlocatable,
             "dropped_ambiguous": self.dropped_ambiguous,
+            "dropped_boundary": self.dropped_boundary,
             "dropped_unknown_concept": self.dropped_unknown_concept,
             "dropped_outside_narrative": self.dropped_outside_narrative,
             "dropped_outside_candidates": self.dropped_outside_candidates,
@@ -285,6 +294,7 @@ def parse_panel_reply(
     *,
     narrative: Sequence[tuple[int, int]] | None = None,
     candidate_iris: Set[str] | None = None,
+    _locator: _SpanLocator | None = None,
 ) -> PanelReply:
     try:
         parsed = _Proposal.model_validate_json(reply.events)
@@ -292,17 +302,15 @@ def parse_panel_reply(
         return PanelReply(error="invalid_response", raw_reply=reply.events)
     if not parsed.tags and "error" in parsed.model_fields_set:
         return PanelReply(error="reported_error", raw_reply=reply.events)
-    locator = _SpanLocator(document.text)
+    locator = _locator if _locator is not None else _SpanLocator(document.text)
     tags: list[SpanAnnotation] = []
-    unlocatable = ambiguous = outside_narrative = unknown = unknown_candidates = 0
+    location_failures = dict.fromkeys(("unlocatable", "ambiguous", "boundary"), 0)
+    outside_narrative = unknown = unknown_candidates = 0
     outside_candidates = outside_rejected = 0
     for proposed in parsed.tags:
         location = locator.locate(proposed)
-        if location == "unlocatable":
-            unlocatable += 1
-            continue
-        if location == "ambiguous":
-            ambiguous += 1
+        if isinstance(location, str):
+            location_failures[location] += 1
             continue
         start, end = location
         if (
@@ -352,8 +360,9 @@ def parse_panel_reply(
         error="no_usable_tags" if parsed.tags and not tags else None,
         raw_reply=reply.events,
         tags_returned=len(parsed.tags),
-        dropped_unlocatable=unlocatable,
-        dropped_ambiguous=ambiguous,
+        dropped_unlocatable=location_failures["unlocatable"],
+        dropped_ambiguous=location_failures["ambiguous"],
+        dropped_boundary=location_failures["boundary"],
         dropped_unknown_concept=unknown,
         dropped_outside_narrative=outside_narrative,
         dropped_outside_candidates=outside_candidates,
@@ -378,7 +387,7 @@ def collect_panel(
     narrative_sources: NarrativeSources | None = None,
     inline_sources: Set[str] = frozenset(),
     candidate_lookup: Callable[[str], Sequence[InlineCandidate]] | None = None,
-    legacy_candidate_lookup: Callable[[str], Sequence[InlineCandidate]] | None = None,
+    legacy_candidate_lookups: Sequence[Callable[[str], Sequence[InlineCandidate]]] = (),
     relocate: bool = False,
 ) -> Iterator[PanelDocument]:
     if len(runners) != 2 or template.count("{document_json}") != 1:
@@ -448,17 +457,17 @@ def collect_panel(
             replies = {}
             if path.exists():
                 checkpoint = PanelDocument.model_validate_json(path.read_bytes())
-                if (
-                    checkpoint.fingerprint != fingerprint
-                    and relocate
-                    and inline_sources
-                    and legacy_candidate_lookup is not None
-                ):
-                    # Reconstruct the table (and candidate allowlist) the stored replies saw.
-                    candidates = legacy_candidate_lookup(document.text)
-                    fingerprint = _fingerprint(
-                        [*fingerprint_parts, inline_prefix + _candidate_table(candidates)]
-                    )
+                if checkpoint.fingerprint != fingerprint and inline_sources:
+                    # Retry and relocate with the exact table the checkpoint attests to.
+                    for lookup in legacy_candidate_lookups:
+                        original_candidates = lookup(document.text)
+                        original_prompt = inline_prefix + _candidate_table(original_candidates)
+                        original_fingerprint = _fingerprint([*fingerprint_parts, original_prompt])
+                        if original_fingerprint == checkpoint.fingerprint:
+                            candidates = original_candidates
+                            inline_prompt = original_prompt
+                            fingerprint = original_fingerprint
+                            break
                 if (
                     checkpoint.fingerprint != fingerprint
                     or checkpoint.document_id != document.document_id
@@ -467,6 +476,7 @@ def collect_panel(
                     raise ValueError(f"checkpoint input changed for {document.document_id}")
                 replies = checkpoint.replies
             candidate_iris = frozenset(row.card.iri for row in candidates)
+            locator = _SpanLocator(document.text)
             for source, run in sorted(runners.items()):
                 previous = replies.get(source)
                 if relocate:
@@ -495,6 +505,7 @@ def collect_panel(
                         concept_exists,
                         narrative=narrative,
                         candidate_iris=candidate_iris if source in inline_sources else None,
+                        _locator=locator,
                     )
                 if result.error:
                     LOGGER.warning(
@@ -510,22 +521,25 @@ def collect_panel(
                         source,
                         result.unknown_concepts,
                     )
-                if result.dropped_unlocatable or result.dropped_ambiguous:
+                if result.dropped_unlocatable or result.dropped_ambiguous or result.dropped_boundary:
                     LOGGER.warning(
-                        "panel tags dropped for %s (%s): %d unlocatable, %d ambiguous",
+                        "panel tags dropped for %s (%s): %d unlocatable, %d ambiguous, %d boundary",
                         document.document_id,
                         source,
                         result.dropped_unlocatable,
                         result.dropped_ambiguous,
+                        result.dropped_boundary,
                     )
                 replies[source] = result
                 row = PanelDocument(
                     fingerprint=fingerprint, document_id=document.document_id, replies=replies
                 )
                 _atomic_write(path, row.model_dump(mode="json"))
-        yield PanelDocument(
-            fingerprint=fingerprint, document_id=document.document_id, replies=replies
-        )
+            # Keep the document lock through consumer publication so a partial revision
+            # cannot overwrite a completed job from a concurrent resume.
+            yield PanelDocument(
+                fingerprint=fingerprint, document_id=document.document_id, replies=replies
+            )
 
 
 # Auth stays in the CLI process. The lookup launcher starts with an empty environment.
@@ -619,27 +633,28 @@ class LookupCodexRunner:
                 ]
             )
         argv.extend(["--model", self.model, "-"])
-        events: list[dict[str, Any]] = [
-            json.loads(line)
-            for line in _run_cli(
-                argv,
-                prompt,
-                cwd,
-                self.timeout,
-            ).splitlines()
-            if line.strip()
-        ]
-        if not events or events[-1].get("type") != "turn.completed":
+        answer = None
+        last_type = None
+        for line in _run_cli(argv, prompt, cwd, self.timeout).splitlines():
+            if not line.strip():
+                continue
+            event = json.loads(line)
+            if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+                raise ValueError("invalid Codex panel event")
+            last_type = event["type"]
+            if last_type == "item.completed":
+                item = event.get("item")
+                if not isinstance(item, dict) or not isinstance(item.get("type"), str):
+                    raise ValueError("invalid Codex panel item")
+                if item["type"] == "agent_message":
+                    answer = item.get("text")
+                    if not isinstance(answer, str):
+                        raise ValueError("invalid Codex panel message")
+        if last_type != "turn.completed":
             raise ValueError("Codex panel turn did not complete")
-        answers = [
-            event["item"]["text"]
-            for event in events
-            if event.get("type") == "item.completed"
-            and event["item"].get("type") == "agent_message"
-        ]
-        if not answers:
+        if answer is None:
             raise ValueError("Codex panel turn returned no answer")
-        return RunnerReply(answers[-1])
+        return RunnerReply(answer)
 
 
 @dataclass(frozen=True)
@@ -674,7 +689,11 @@ class LookupClaudeRunner:
             argv.extend(["--allowedTools", "mcp__folio__lookup"])
         argv.extend(["--permission-mode", "dontAsk"])
         result = json.loads(_run_cli(argv, prompt, cwd, self.timeout))
-        if result.get("is_error") or not isinstance(result.get("result"), str):
+        if (
+            not isinstance(result, dict)
+            or result.get("is_error")
+            or not isinstance(result.get("result"), str)
+        ):
             raise ValueError("Claude panel turn did not complete")
         return RunnerReply(result["result"])
 

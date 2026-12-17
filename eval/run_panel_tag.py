@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 from folio_eval.concept_card import concept_card
 from folio_eval.enrich_job_export import enrich_job
@@ -27,11 +29,33 @@ from folio_eval.resolve_labels import folio_cache_file
 from folio_eval.span_ontology import has_definition, load_snapshot
 from folio_eval.span_schema import Layer, SpanAnnotation, SpanDocument
 from folio_eval.span_score import Counts, score_passage_report
-from folio_eval.synthetic_checkpoint import _atomic_write
+from folio_eval.synthetic_checkpoint import _atomic_write, fsync_directory
 from folio_eval.verifier_collect import Runner
 from pydantic import TypeAdapter
 
 DEFAULT_TEMPLATE = Path(__file__).parent / "spanbench/h0/prompt_template_v2.md"
+
+
+def _publish_job(output: Path, document_id: str, job: dict[str, Any]) -> None:
+    """Archive prior files before exposing a new current job."""
+    jobs = output / "jobs"
+    superseded = output / "superseded"
+    current = jobs / f'{job["cache"]["jobId"]}.json'
+    for path in jobs.glob("*.json"):
+        if path == current:
+            continue
+        try:
+            previous = json.loads(path.read_bytes())
+        except FileNotFoundError:
+            # A concurrent run can archive a different document's job.
+            continue
+        if previous["cache"]["job"]["result"]["metadata"]["document_id"] == document_id:
+            superseded.mkdir(exist_ok=True)
+            path.replace(superseded / path.name)
+            fsync_directory(superseded)
+            fsync_directory(jobs)
+            fsync_directory(output)
+    _atomic_write(current, job)
 
 
 def run_panel(
@@ -77,10 +101,18 @@ def run_panel(
         graph, digest = load_snapshot(cwd / "FOLIO.owl")
         labels = ExactLabelLookup(graph) if inline_sources else None
         candidate_lookup = partial(inline_candidates, labels) if labels is not None else None
-        legacy_candidate_lookup = (
-            partial(inline_candidates, labels, preserve_edge_punctuation=False)
-            if labels is not None and relocate
-            else None
+        legacy_candidate_lookups = (
+            (
+                partial(inline_candidates, labels, include_punctuation_only=False),
+                partial(
+                    inline_candidates,
+                    labels,
+                    preserve_edge_punctuation=False,
+                    include_punctuation_only=False,
+                ),
+            )
+            if labels is not None
+            else ()
         )
 
         def is_class(iri: str) -> bool:
@@ -105,7 +137,7 @@ def run_panel(
             narrative_sources=narrative_sources,
             inline_sources=inline_sources,
             candidate_lookup=candidate_lookup,
-            legacy_candidate_lookup=legacy_candidate_lookup,
+            legacy_candidate_lookups=legacy_candidate_lookups,
             relocate=relocate,
         ):
             document = by_id[collected.document_id]
@@ -130,7 +162,7 @@ def run_panel(
                 review_set=f"Span benchmark · {document.document_id}",
             )
             job_id = job["cache"]["jobId"]
-            _atomic_write(output / "jobs" / f"{job_id}.json", job)
+            _publish_job(output, document.document_id, job)
             replies = {}
             for name, reply in collected.replies.items():
                 tag_counts = reply.tag_counts()
@@ -166,6 +198,7 @@ def run_panel(
             },
             "documents": per_document,
             "passage_strict": {
+                "coverage": {"complete": len(scored_gold), "total": len(passage_gold)},
                 "models": {
                     name: score_passage_report(tags, scored_gold, partial(has_definition, graph))
                     for name, tags in predictions.items()

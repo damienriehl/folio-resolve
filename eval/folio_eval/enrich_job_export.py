@@ -186,47 +186,38 @@ def enrich_job(
                 }
             )
 
-    span_annotations = [tag.model_dump(mode="json") for tag in ordered]
-    review_input = (
-        review_set,
-        document.document_type,
-        ontology_sha256,
-        span_annotations,
-        sorted((review_reasons or {}).items()),
-    )
-    text_digest = hashlib.sha256(document.text.encode()).hexdigest()
-    review_digest = hashlib.sha256(json.dumps(review_input, sort_keys=True).encode()).hexdigest()
-    job_id = _id((document.document_id, text_digest, review_digest))
+    job: dict[str, Any] = {
+        "status": "completed",
+        "review_set": review_set,
+        "created_at": EXPORT_TIMESTAMP,
+        "updated_at": EXPORT_TIMESTAMP,
+        "input": {
+            "content": document.text,
+            "format": "plain_text",
+            "filename": f"{document.document_id}.txt",
+            "ontology": "folio",
+        },
+        "result": {
+            "canonical_text": {"full_text": document.text, "source_format": "plain_text"},
+            "annotations": annotations,
+            "properties": properties,
+            "individuals": individuals,
+            "metadata": {
+                "document_id": document.document_id,
+                "document_type": document.document_type,
+                "ontology_sha256": ontology_sha256,
+                "enrich_revision": ENRICH_REVISION,
+                "span_offset_unit": "utf16",
+                "span_annotations": [tag.model_dump(mode="json") for tag in ordered],
+            },
+        },
+    }
+    digest = hashlib.sha256(json.dumps(job, sort_keys=True).encode()).hexdigest()
+    job_id = _id(digest)
     return {
         "cache": {
             "jobId": job_id,
             "normalizedText": document.text,
-            "job": {
-                "id": job_id,
-                "status": "completed",
-                "review_set": review_set,
-                "created_at": EXPORT_TIMESTAMP,
-                "updated_at": EXPORT_TIMESTAMP,
-                "input": {
-                    "content": document.text,
-                    "format": "plain_text",
-                    "filename": f"{document.document_id}.txt",
-                    "ontology": "folio",
-                },
-                "result": {
-                    "canonical_text": {"full_text": document.text, "source_format": "plain_text"},
-                    "annotations": annotations,
-                    "properties": properties,
-                    "individuals": individuals,
-                    "metadata": {
-                        "document_id": document.document_id,
-                        "document_type": document.document_type,
-                        "ontology_sha256": ontology_sha256,
-                        "enrich_revision": ENRICH_REVISION,
-                        "span_offset_unit": "utf16",
-                        "span_annotations": span_annotations,
-                    },
-                },
-            },
+            "job": {"id": job_id, **job},
         },
     }

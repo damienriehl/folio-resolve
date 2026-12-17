@@ -187,7 +187,12 @@ def score_spans(
         for tag in annotations:
             if tag.document_id not in by_id:
                 raise ValueError(f"unknown document: {tag.document_id}")
-            tag.quoted_text(by_id[tag.document_id])
+            actual = tag.quoted_text(by_id[tag.document_id])
+            if tag.text is not None and tag.text != actual:
+                raise ValueError(
+                    f"span quote differs from document slice for "
+                    f"{tag.document_id} at [{tag.start}, {tag.end})"
+                )
             if is_gold and (
                 tag.reviewer_verdict == "rejected"
                 or (gold_mode == "review" and tag.reviewer_verdict not in {"confirmed", "swapped"})

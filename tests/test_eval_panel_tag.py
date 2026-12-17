@@ -1,4 +1,6 @@
 import json
+import random
+import re
 from pathlib import Path
 
 import pytest
@@ -82,18 +84,23 @@ def test_unlocatable_tag_drops_individually_logs_and_continues(tmp_path, caplog)
         ),
         ("🙂 Claim", "Claim", "", "", (2, 7, "Claim")),
         ("Unique Claim!", "Claim", "wrong context", "!", (7, 12, "Claim")),
-        ("A\t  Claim!", " Claim", "A ", "!", (3, 9, " Claim")),
-        ("!Claim  \tB", "Claim ", "!", " B", (1, 7, "Claim ")),
-        ("A  Claim!", " Claim", "A ", "!", (2, 8, " Claim")),
+        ("A\t  Claim!", " Claim", "A ", "!", (4, 9, "Claim")),
+        ("!Claim  \tB", "Claim ", "!", " B", (1, 6, "Claim")),
+        ("A  Claim!", " Claim", "A ", "!", (3, 8, "Claim")),
         ("counterclaim; claim", "claim", "", "", (14, 19, "claim")),
-        ("counterclaim; claim", "claim", "", ";", (14, 19, "claim")),
+        ("counterclaim; claim;", "claim", "", ";", (14, 19, "claim")),
+        ("A\nB\t  Claim!", "  Claim", "A B\t", "!", (6, 11, "Claim")),
+        ("A\nClaim !", " Claim ", "A", "!", (2, 7, "Claim")),
+        ("e\u0301claim", "claim", "e\u0301", "", (2, 7, "claim")),
+        ("a_claim", "claim", "", "", (2, 7, "claim")),
         ("é§ 12!", "§ 12", "", "", (1, 5, "§ 12")),
         ("(c)é!", "(c)", "", "", (0, 3, "(c)")),
     ],
     ids=[
         "line-wrap", "normalized-context", "astral", "unique-quote",
         "leading-whitespace", "trailing-whitespace", "exact-whitespace",
-        "only-whole-word", "skip-invalid-context", "leading-punctuation", "trailing-punctuation",
+        "only-whole-word", "only-valid-context", "review-shared-whitespace", "quote-edges-supply-joins",
+        "combining-mark", "underscore", "leading-punctuation", "trailing-punctuation",
     ],
 )
 def test_located_offset_slices_original_source(text, quote, before, after, expected):
@@ -116,10 +123,18 @@ def test_one_tag_locates_only_the_contextual_occurrence():
     assert (tag.start, tag.end, tag.text) == (20, 25, "Claim")
 
 
-@pytest.mark.parametrize("before", ["", "wrong context"])
-def test_quote_only_fallback_counts_all_whitespace_equivalent_occurrences(before):
-    doc = document(text="force\nclaim; force claim")
-    proposed = {**TAG, "quote": "force claim", "before": before}
+@pytest.mark.parametrize(
+    ("text", "before", "after"),
+    [
+        ("force\nclaim; force claim", "", ""),
+        ("force\nclaim; force claim", "wrong context", ""),
+        ("Intro force\nclaim now; Intro force claim now", "Intro ", " now"),
+    ],
+    ids=["quote-only", "fallback", "review-normalized-context"],
+)
+def test_locator_counts_all_whitespace_equivalent_occurrences(text, before, after):
+    doc = document(text=text)
+    proposed = {**TAG, "quote": "force claim", "before": before, "after": after}
     result = parse_panel_reply(
         RunnerReply(json.dumps({"tags": [proposed]})), doc, "first", concept_exists
     )
@@ -128,18 +143,24 @@ def test_quote_only_fallback_counts_all_whitespace_equivalent_occurrences(before
 
 
 @pytest.mark.parametrize(
-    ("text", "quote", "before", "after"),
+    ("text", "quote", "before", "after", "failure"),
     [
-        ("counterclaim", "claim", "", ""),
-        ("counterclaim", "claim", "counter", ""),
-        ("a\ncounterclaim", "claim", "a counter", ""),
-        ("claimothèque", "claim", "", "othèque"),
-        ("éclaim", "claim", "é", ""),
-        ("e\u0301claim", "claim", "e\u0301", ""),
+        ("counterclaim", "claim", "", "", "unlocatable"),
+        ("counterclaim", "claim", "counter", "", "boundary"),
+        ("a\ncounterclaim", "claim", "a counter", "", "boundary"),
+        ("claimothèque", "claim", "", "othèque", "boundary"),
+        ("éclaim", "claim", "é", "", "boundary"),
+        ("counterclaim; claim", "claim", "counter", ";", "boundary"),
+        ("counterclaim; claim", "claim", "", ";", "boundary"),
+        ("claim²", "claim", "", "", "unlocatable"),
+        ("anything", " \t\n", "", "", "unlocatable"),
     ],
-    ids=["quote-only", "exact-context", "normalized-context", "right-edge", "unicode", "mark"],
+    ids=[
+        "quote-only", "exact-context", "normalized-context", "right-edge", "unicode",
+        "review-both-contexts", "review-right-context", "unicode-digit", "blank-quote",
+    ],
 )
-def test_inside_a_word_is_unlocatable_even_with_context(text, quote, before, after):
+def test_locator_rejects_invalid_boundaries_without_redirecting(text, quote, before, after, failure):
     proposed = {**TAG, "quote": quote, "before": before, "after": after}
     result = parse_panel_reply(
         RunnerReply(json.dumps({"tags": [proposed]})),
@@ -148,7 +169,81 @@ def test_inside_a_word_is_unlocatable_even_with_context(text, quote, before, aft
         concept_exists,
     )
     assert not result.tags
-    assert result.dropped_unlocatable == 1
+    assert result.tag_counts()[f"dropped_{failure}"] == 1
+
+
+def _locate(text, quote, before="", after=""):
+    proposal = {**TAG, "quote": quote, "before": before, "after": after}
+    raw = RunnerReply(json.dumps({"tags": [proposal]}))
+    return parse_panel_reply(raw, document(text=text), "first", concept_exists)
+
+
+def test_seeded_locator_span_and_context_properties():
+    rng = random.Random(524)
+    alphabet = "aaBé2𐐀🙂.,_ \t\n"
+    whitespace = (" ", "\t", "\n", " \n\t")
+    accepted = contextual = 0
+    for case in range(6_000):
+        text = "".join(rng.choices(alphabet, k=rng.randrange(1, 42)))
+        start, end = sorted(rng.sample(range(len(text) + 1), 2))
+
+        def rewrite(chunk):
+            return re.sub(r"\s+", lambda _: rng.choice(whitespace), chunk)
+
+        quote = rewrite(text[start:end])
+        before = rewrite(text[max(0, start - rng.randrange(1, 8)) : start])
+        after = rewrite(text[end : end + rng.randrange(1, 8)])
+        if case % 3 == 0:
+            before = after = ""
+        elif case % 3 == 1:
+            before += " impossible context"
+        result = _locate(text, quote, before, after)
+        assert result == _locate(text, quote, before, after)
+
+        if not result.tags:
+            continue
+        accepted += 1
+        (tag,) = result.tags
+        actual = text[tag.start : tag.end]
+        assert tag.text == actual == actual.strip()
+        normalized_quote = " ".join(quote.split())
+        assert " ".join(actual.split()) == normalized_quote
+        for edge, neighbor in (
+            (actual[0], text[tag.start - 1] if tag.start else ""),
+            (actual[-1], text[tag.end : tag.end + 1]),
+        ):
+            assert not (
+                (edge.isalpha() or edge.isdigit()) and (neighbor.isalpha() or neighbor.isdigit())
+            )
+
+        # Use the source's whitespace before and after the trimmed quote as the
+        # independent join oracle for contexts copied from this occurrence.
+        if case % 3 == 2 and (before or after):
+            contextual += 1
+            prefix = re.sub(r"\s+", " ", text[:tag.start])
+            suffix = re.sub(r"\s+", " ", text[tag.end:])
+            relevant_before = re.sub(r"\s+", " ", before + quote[: len(quote) - len(quote.lstrip())])
+            relevant_after = re.sub(r"\s+", " ", quote[len(quote.rstrip()) :] + after)
+            assert not before or prefix.endswith(relevant_before)
+            assert not after or suffix.startswith(relevant_after)
+    assert accepted > 1_000
+    assert contextual > 300
+
+
+def test_locator_counts_overlapping_punctuation_matches():
+    assert _locate("...", "..").dropped_ambiguous == 1
+
+
+def test_seeded_quote_only_repeated_valid_occurrences_are_ambiguous():
+    rng = random.Random(918)
+    for _ in range(5_000):
+        first = "".join(rng.choices("abé𐐀🙂.!29", k=rng.randrange(1, 7)))
+        last = "".join(rng.choices("cdé𐐀🙂,.34", k=rng.randrange(1, 7)))
+        copies = [first + rng.choice((" ", "\t ", "\n")) + last for _ in range(rng.randrange(2, 5))]
+        text = " ; ".join(copies)
+        result = _locate(text, f"\t{first} {last}\n")
+        assert not result.tags
+        assert result.dropped_ambiguous == 1
 
 
 def test_nested_quotes_both_locate():
@@ -339,6 +434,20 @@ def test_inline_candidate_labels_keep_edge_punctuation(ontology_file, text):
     assert [row.card.iri for row in inline_candidates(labels, text)] == [iri]
 
 
+@pytest.mark.parametrize(("text", "label"), [("§", "§"), ("See [§].", "§"), ("!\t\n  ?", "! ?")])
+def test_inline_candidates_include_punctuation_only_labels(ontology_file, text, label):
+    from folio_eval.lookup_labels import ExactLabelLookup
+    from folio_eval.panel_tag import inline_candidates
+    from folio_eval.span_ontology import load_snapshot
+
+    ontology_file.write_text(ontology_file.read_text().replace("§ 12</rdfs:label>", f"{label}</rdfs:label>"))
+    graph, _ = load_snapshot(ontology_file)
+    labels = ExactLabelLookup(graph)
+    iri = "https://folio.openlegalstandard.org/Rsection"
+    assert labels.matches(label) == [(iri, True)]
+    assert [row.card.iri for row in inline_candidates(labels, text)] == [iri]
+
+
 @pytest.mark.parametrize("inline_source", ["codex", "claude"])
 def test_cli_inline_is_tool_free_and_restricts_tags_and_rejections(
     ontology_file, tmp_path, monkeypatch, inline_source
@@ -424,6 +533,43 @@ def test_cli_inline_is_tool_free_and_restricts_tags_and_rejections(
         run_panel_tag.main()
 
 
+@pytest.mark.parametrize(
+    ("provider", "malformed"),
+    [
+        ("codex", 'null\n{"type": "turn.completed"}'),
+        ("codex", '{"type":"item.completed","item":null}\n{"type":"turn.completed"}'),
+        (
+            "codex",
+            '{"type":"item.completed","item":{"type":"agent_message","text":[]}}\n'
+            '{"type":"turn.completed"}',
+        ),
+        ("claude", "[]"),
+    ],
+    ids=["null-event", "null-item", "non-string-answer", "non-object-response"],
+)
+def test_malformed_provider_envelope_is_retryable(tmp_path, monkeypatch, provider, malformed):
+    import folio_eval.panel_tag as panel
+
+    runner_class = panel.LookupCodexRunner if provider == "codex" else panel.LookupClaudeRunner
+    answer = json.dumps({"tags": []})
+    valid = (
+        json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": answer}})
+        + '\n{"type": "turn.completed"}'
+        if provider == "codex" else json.dumps({"result": answer})
+    )
+    envelopes = iter([malformed, valid])
+    monkeypatch.setattr(panel, "_run_cli", lambda *_: next(envelopes))
+    good = FakeRunner()
+    runner = runner_class("fake", lookup_mode="inline")
+    (first,) = collect([document()], good, runner, tmp_path / "out")
+    assert first.replies["first"].succeeded
+    assert not first.replies["second"].succeeded
+    assert first.replies["second"].error == "runner_failed"
+    (resumed,) = collect([document()], good, runner, tmp_path / "out")
+    assert resumed.replies["second"].succeeded
+    assert len(good.prompts) == 1
+
+
 def test_reported_error_with_zero_tags_retries_only_failed_source(tmp_path):
     raw = '{"tags":[],"error":"FOLIO lookup was blocked: interactive approval is unavailable in exec mode."}'
     good = FakeRunner()
@@ -485,6 +631,44 @@ def test_all_unlocatable_vote_retries_only_that_source_and_reports_partial_cover
     }
 
 
+def test_resume_exports_only_current_job_and_preserves_superseded_ids(ontology_file, tmp_path):
+    from run_panel_tag import run_panel
+
+    claim = "https://folio.openlegalstandard.org/Rclaim"
+    vote = {**TAG, "concept": claim}
+    docs = [document(text="Claim"), document(1, "Claim")]
+    out = tmp_path / "out"
+    good = FakeRunner(vote)
+
+    def run(peer):
+        run_panel(
+            docs, {"a": good, "b": peer},
+            ontology=ontology_file, template=TEMPLATE, output=out,
+            model_identities={"a": "fake", "b": "fake"}, passage_gold={"doc-0": {claim}},
+        )
+        return json.loads((out / "panel-report.json").read_text())
+
+    def failed_only_gold(prompt, cwd):
+        return FakeRunner({**vote, "quote": "Other"} if "doc-0" in prompt else vote)(prompt, cwd)
+
+    partial = run(failed_only_gold)
+    old_id = partial["documents"]["doc-0"]["job_id"]
+    archive_bytes = (out / "jobs" / f"{old_id}.json").read_bytes()
+    resumed = run(FakeRunner(vote))
+    current_id = resumed["documents"]["doc-0"]["job_id"]
+    other_id = partial["documents"]["doc-1"]["job_id"]
+    assert current_id != old_id
+    assert resumed["documents"]["doc-1"]["job_id"] == other_id
+    assert sorted(path.stem for path in (out / "jobs").glob("*.json")) == sorted([current_id, other_id])
+    (archived,) = (out / "superseded").glob("*.json")
+    assert archived.stem == old_id
+    assert archived.read_bytes() == archive_bytes
+    assert partial["coverage"] == {"complete": 1, "total": 2}
+    assert partial["passage_strict"]["coverage"] == {"complete": 0, "total": 1}
+    assert resumed["passage_strict"]["coverage"] == {"complete": 1, "total": 1}
+    assert resumed["passage_strict"]["merged"]["overall"]["tp"] == 1
+
+
 def test_relocate_checkpoint_written_by_730cfed_with_inline_candidates(ontology_file, tmp_path):
     import hashlib
 
@@ -530,6 +714,82 @@ def test_relocate_checkpoint_written_by_730cfed_with_inline_candidates(ontology_
     assert list((tmp_path / "jobs").glob("*.json")) == [job_path]
     with pytest.raises(ValueError, match="checkpoint input changed"):
         run_panel([doc], {"a": first, "b": second}, **{**kwargs, "template": TEMPLATE + " changed"})
+
+
+@pytest.mark.parametrize("inline_failed", [False, True])
+def test_resume_older_checkpoint_reuses_verified_original_prompt_and_table(
+    ontology_file, tmp_path, inline_failed
+):
+    import hashlib
+
+    from run_panel_tag import run_panel
+
+    doc = document(text="§ 12 Claim")
+    fixture = Path(__file__).parent / "fixtures/spanbench/panel_checkpoint_730cfed.json"
+    snapshot = json.loads(fixture.read_text())
+    if inline_failed:
+        replies = snapshot["replies"]
+        replies["a"], replies["b"] = replies["b"], replies["a"]
+        # Keep the successful peer as source b, as originally written for this variant.
+        replies["b"]["tags"][0]["sources"] = ["b"]
+        replies["b"]["tags"][0]["lineage"][0]["source"] = "b"
+    checkpoints = tmp_path / "checkpoints"
+    checkpoints.mkdir()
+    path = checkpoints / f"{hashlib.sha256(doc.document_id.encode()).hexdigest()}.json"
+    path.write_text(json.dumps(snapshot))
+    claim = {**TAG, "concept": "https://folio.openlegalstandard.org/Rclaim"}
+    section = {**TAG, "concept": "https://folio.openlegalstandard.org/Rsection", "quote": "§ 12"}
+    retry = FakeRunner([claim, section])
+    no_retry = FakeRunner(stop_after=0)
+    run_panel(
+        [doc], {"a": retry if inline_failed else no_retry, "b": no_retry if inline_failed else retry},
+        ontology=ontology_file, template=TEMPLATE, output=tmp_path,
+        model_identities={"a": "fake", "b": "fake"}, passage_gold={}, lookup_modes={"a": "inline"},
+    )
+    (prompt,) = retry.prompts
+    after = json.loads(path.read_text())
+    assert after["fingerprint"] == snapshot["fingerprint"]
+    if inline_failed:
+        assert "| https://folio.openlegalstandard.org/Rclaim | Claim |" in prompt
+        assert "| https://folio.openlegalstandard.org/Rsection |" not in prompt
+        assert after["replies"]["a"]["dropped_outside_candidates"] == 1
+    else:
+        assert "| IRI |" not in prompt
+        assert len(after["replies"]["b"]["tags"]) == 2
+
+
+def test_resume_checkpoint_from_before_punctuation_only_candidates(ontology_file, tmp_path, monkeypatch):
+    from functools import partial
+
+    import run_panel_tag as panel
+
+    # Add the punctuation as an alternate so the snapshot can also match the word label.
+    ontology_file.write_text(ontology_file.read_text().replace(
+        "<skos:altLabel>Rule (c)</skos:altLabel>",
+        "<skos:altLabel>Rule (c)</skos:altLabel><skos:altLabel>§</skos:altLabel>",
+    ))
+    doc = document(text="§ Claim")
+    claim = {**TAG, "concept": "https://folio.openlegalstandard.org/Rclaim"}
+    section = {**TAG, "concept": "https://folio.openlegalstandard.org/Rsection", "quote": "§"}
+    failed, peer = FakeRunner({**claim, "quote": "Other"}), FakeRunner(claim)
+    kwargs = {
+        "ontology": ontology_file, "template": TEMPLATE, "output": tmp_path,
+        "model_identities": {"a": "fake", "b": "fake"}, "passage_gold": {},
+        "lookup_modes": {"a": "inline"},
+    }
+    with monkeypatch.context() as previous:
+        previous.setattr(
+            panel, "inline_candidates", partial(panel.inline_candidates, include_punctuation_only=False)
+        )
+        panel.run_panel([doc], {"a": failed, "b": peer}, **kwargs)
+    assert "| https://folio.openlegalstandard.org/Rsection |" not in failed.prompts[0]
+
+    retry = FakeRunner([claim, section])
+    panel.run_panel([doc], {"a": retry, "b": peer}, **kwargs)
+    assert retry.prompts == failed.prompts
+    assert len(peer.prompts) == 1
+    report = json.loads((tmp_path / "panel-report.json").read_text())
+    assert report["documents"]["doc-0"]["replies"]["a"]["dropped_outside_candidates"] == 1
 
 
 def test_fake_panel_end_to_end_writes_jobs_and_definition_split(ontology_file, tmp_path):

@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -129,3 +130,21 @@ def test_export_job_id_changes_with_tag_set_text_and_review_input():
     assert job_id([claim, extra], DOC.model_copy(update={"text": DOC.text + "."})) != original
     assert job_id([claim, extra], review_reasons={claim.key: "Read this again."}) != original
     assert job_id([claim, extra], review_set="Another review") != original
+
+def test_export_job_id_includes_rendered_review_data_and_metadata(monkeypatch):
+    claim = tag("class", "force", 16, 21)
+
+    def build(lookup):
+        return enrich_job(DOC, [claim], lookup, ontology_sha256="a" * 64, is_class=lambda _: True)["cache"]
+
+    original = build(card)
+    changed = build(lambda iri: replace(card(iri), synonyms=("One more synonym",)))
+    assert changed["job"]["result"]["annotations"][0]["concepts"][0]["folio_alt_labels"] == [
+        "One more synonym",
+    ]
+    assert changed["jobId"] != original["jobId"]
+
+    monkeypatch.setattr("folio_eval.enrich_job_export.ENRICH_REVISION", "updated")
+    updated = build(card)
+    assert updated["job"]["result"]["metadata"]["enrich_revision"] == "updated"
+    assert updated["jobId"] != original["jobId"]
