@@ -109,7 +109,7 @@ def test_real_rows_require_traceable_source_fields(manifest):
     for row in manifest.documents:
         if isinstance(row, _Real):
             assert row.document_type in REAL_TYPES | TIMEKEEPING_TYPES
-            assert 300 <= len((H0 / row.path).read_text().split()) <= 500
+            assert (H0 / row.path).read_text().strip()
 
 
 def test_all_required_types_exist_or_are_documented_pending_real(manifest):
@@ -163,3 +163,37 @@ def test_modeled_timekeeping_exemplars_have_all_four_subtypes(manifest):
         text = (H0 / row.path).read_text()
         assert 300 <= len(text.split()) <= 500
         assert len(re.findall(r"\b\d+\.\d h\b", text)) >= 4
+
+
+def test_real_rows_accept_a_whole_document(tmp_path, monkeypatch):
+    import sys
+
+    document = tmp_path / "documents/whole.txt"
+    document.parent.mkdir()
+    document.write_text("Paragraph with public filing text. " * 120)
+    manifest = _Manifest.model_validate(
+        {
+            "schema_version": 1,
+            "pending_real": [],
+            "pending_real_note": "Complete.",
+            "documents": [
+                {
+                    "kind": "real",
+                    "document_id": "whole",
+                    "document_type": "motion",
+                    "path": "documents/whole.txt",
+                    "sha256": hashlib.sha256(document.read_bytes()).hexdigest(),
+                    "source": {
+                        "court_or_agency": "Example court",
+                        "identifier": "1",
+                        "url": "https://example.org/filing",
+                        "retrieved_on": "2026-12-17",
+                        "filer": "Example filer",
+                    },
+                }
+            ],
+        }
+    )
+    monkeypatch.setattr(sys.modules[__name__], "H0", tmp_path)
+    test_real_rows_require_traceable_source_fields(manifest)
+    test_stored_hash_matches_every_document_byte(manifest)

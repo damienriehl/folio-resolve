@@ -107,3 +107,18 @@ def test_depth_one_and_siblings_come_from_parent_traversal(snapshot):
     assert immediate_neighbors(graph, PREFIX + "Rroot") == {PREFIX + "Rfull", PREFIX + "Rempty"}
     assert sibling_iris(graph, PREFIX + "Rfull") == (PREFIX + "Rempty",)
     assert concept_card(graph, PREFIX + "Rproperty").definition == "A relation."
+
+
+def test_two_french_alternate_labels_stay_in_translations(snapshot):
+    snapshot.write_text(
+        snapshot.read_text().replace(
+            '<skos:altLabel xml:lang="fr">Une traduction longue</skos:altLabel>',
+            '<skos:altLabel xml:lang="fr">Première traduction</skos:altLabel>'
+            '<skos:altLabel xml:lang="fr">Une traduction longue</skos:altLabel>',
+        ),
+        encoding="utf-8",
+    )
+    graph, _ = load_snapshot(snapshot)
+    card = concept_card(graph, PREFIX + "Rfull")
+    assert card.translations == (("fr", "Première traduction"), ("fr", "Une traduction longue"))
+    assert card.synonyms == ("Another term",)

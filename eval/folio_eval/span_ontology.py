@@ -24,6 +24,34 @@ else:
 _LOAD_LOCK = Lock()
 
 
+class Snapshot(FOLIO):  # type: ignore[misc]  # folio-python ships without stubs
+    """Keep the language-tagged alternate labels that folio-python flattens."""
+
+    language_tagged_labels: dict[str, set[tuple[str, str]]]
+
+    def parse_owl(self, buffer: str) -> None:
+        super().parse_owl(buffer)
+        iri_attr = self.get_ns_tag("rdf", "about")
+        language_attr = self.get_ns_tag("xml", "lang")
+        alt_label = self.get_ns_tag("skos", "altLabel")
+        self.language_tagged_labels = {}
+        for node in self.tree.iterchildren():
+            iri = node.get(iri_attr)
+            if not iri:
+                continue
+            for label in node.iterchildren(tag=alt_label):
+                language = label.get(language_attr)
+                if language and label.text:
+                    self.language_tagged_labels.setdefault(iri, set()).add((language, label.text))
+
+
+def tagged_alt_labels(graph: FOLIO, iri: str) -> set[tuple[str, str]]:
+    if isinstance(graph, Snapshot):
+        return graph.language_tagged_labels.get(iri, set())
+    node = graph[iri]
+    return set(node.translations.items()) if node is not None else set()
+
+
 def load_snapshot(path: Path) -> tuple[FOLIO, str]:
     raw = path.read_bytes()
     owl = raw.decode("utf-8")
@@ -34,7 +62,7 @@ def load_snapshot(path: Path) -> tuple[FOLIO, str]:
         patch.object(FOLIO, "load_owl", return_value=owl),
         patch("folio.graph.alea_llm_client", None),
     ):
-        graph = FOLIO(use_cache=False)
+        graph = Snapshot(use_cache=False)
     return graph, hashlib.sha256(raw).hexdigest()
 
 

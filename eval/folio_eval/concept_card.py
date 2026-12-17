@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from functools import cache
 from typing import TYPE_CHECKING
 
-from .span_ontology import ontology_entry
+from .span_ontology import ontology_entry, tagged_alt_labels
 
 if TYPE_CHECKING:
     from folio import FOLIO
@@ -151,26 +151,26 @@ def concept_card(graph: FOLIO, iri: str) -> ConceptCard:
 def _card(
     entry: OWLClass | OWLObjectProperty, cls: OWLClass | None, path: tuple[str, ...], graph: FOLIO
 ) -> ConceptCard:
-    translated = cls.translations if cls else {}
-    other_labels = {*translated.values(), cls.hidden_label if cls else None}
+    translated = tagged_alt_labels(graph, entry.iri)
+    other_labels = {_clean(label) for _, label in translated} | {
+        _clean(cls.hidden_label) if cls else ""
+    }
     return ConceptCard(
         iri=entry.iri,
         preferred_label=_clean(entry.preferred_label) or _clean(entry.label) or entry.iri,
         definition=_clean(entry.definition) or None,
         synonyms=_ordered_text(
-            [value for value in entry.alternative_labels if value not in other_labels]
+            [value for value in entry.alternative_labels if _clean(value) not in other_labels]
         ),
         hidden_label=(_clean(cls.hidden_label) or None) if cls else None,
         examples=_ordered_text(entry.examples),
         translations=tuple(
             sorted(
                 (lang, label.strip())
-                for lang, label in translated.items()
+                for lang, label in translated
                 if lang.lower().split("-", 1)[0] != "en" and label.strip()
             )
-        )
-        if cls
-        else (),
+        ),
         cross_references=_ordered_text([*cls.see_also, cls.is_defined_by or ""]) if cls else (),
         parent_path=tuple(_class_label(graph, parent) for parent in path),
     )
