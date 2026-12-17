@@ -1,0 +1,154 @@
+"""Collect the blind panel with a pinned local snapshot and export review jobs."""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Sequence
+from functools import partial
+from pathlib import Path
+
+from folio_eval.concept_card import concept_card
+from folio_eval.enrich_job_export import enrich_job
+from folio_eval.panel_merge import merge_panel
+from folio_eval.panel_tag import (
+    LookupClaudeRunner,
+    LookupCodexRunner,
+    collect_panel,
+    lookup_workspace,
+)
+from folio_eval.resolve_labels import folio_cache_file
+from folio_eval.span_ontology import has_definition, load_snapshot
+from folio_eval.span_schema import Layer, SpanAnnotation, SpanDocument
+from folio_eval.span_score import Counts, score_passage_report
+from folio_eval.synthetic_checkpoint import _atomic_write
+from folio_eval.verifier_collect import Runner
+from pydantic import TypeAdapter
+
+DEFAULT_TEMPLATE = Path(__file__).parent / "spanbench/h0/prompt_template_v1.md"
+
+
+def run_panel(
+    documents: Sequence[SpanDocument],
+    runners: dict[str, Runner],
+    *,
+    ontology: Path,
+    template: str,
+    output: Path,
+    model_identities: dict[str, str],
+    passage_gold: dict[str, set[str]],
+) -> None:
+    by_id = {doc.document_id: doc for doc in documents}
+    if len(by_id) != len(documents):
+        raise ValueError("duplicate document IDs")
+    if passage_gold.keys() - by_id.keys():
+        raise ValueError("unknown document IDs in passage gold")
+    per_document: dict[str, object] = {}
+    predictions: dict[str, list[SpanAnnotation]] = {source: [] for source in runners}
+    merged_tags: list[SpanAnnotation] = []
+    tp = fp = fn = 0
+    with lookup_workspace(ontology, output) as cwd:
+        graph, digest = load_snapshot(cwd / "FOLIO.owl")
+
+        def is_class(iri: str) -> bool:
+            node = graph[iri]
+            return node is not None and node.iri == iri
+
+        def concept_exists(iri: str, layer: Layer) -> bool:
+            if layer == "property":
+                prop = graph.get_property(iri)
+                return prop is not None and prop.iri == iri
+            return is_class(iri)
+
+        for collected in collect_panel(
+            documents,
+            runners,
+            template=template,
+            cwd=cwd,
+            checkpoint_dir=output / "checkpoints",
+            ontology_sha256=digest,
+            concept_exists=concept_exists,
+            model_identities=model_identities,
+        ):
+            document = by_id[collected.document_id]
+            votes = {name: reply.tags for name, reply in collected.replies.items()}
+            result = merge_panel(votes)
+            tp += result.agreement.tp
+            fp += result.agreement.fp
+            fn += result.agreement.fn
+            merged_tags.extend(result.tags)
+            for source, tags in votes.items():
+                predictions[source].extend(tags)
+            job = enrich_job(
+                document,
+                result.tags,
+                partial(concept_card, graph),
+                ontology_sha256=digest,
+                is_class=is_class,
+                review_set=f"Span benchmark · {document.document_id}",
+            )
+            job_id = job["cache"]["jobId"]
+            _atomic_write(output / "jobs" / f"{job_id}.json", job)
+            per_document[document.document_id] = {
+                "agreement": result.agreement.to_json(),
+                "replies": {
+                    name: {
+                        "tag_count": len(reply.tags),
+                        "error": reply.error,
+                        "unknown_concepts": reply.unknown_concepts,
+                    }
+                    for name, reply in collected.replies.items()
+                },
+                "job_id": job_id,
+            }
+        report = {
+            "ontology_sha256": digest,
+            "models": model_identities,
+            "agreement": Counts(tp, fp, fn).to_json(),
+            "documents": per_document,
+            "passage_strict": {
+                "models": {
+                    name: score_passage_report(tags, passage_gold, partial(has_definition, graph))
+                    for name, tags in predictions.items()
+                },
+                "merged": score_passage_report(
+                    merged_tags,
+                    passage_gold,
+                    partial(has_definition, graph),
+                ),
+            },
+        }
+        _atomic_write(output / "panel-report.json", report)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--documents", type=Path, required=True, help="SpanDocument JSON array")
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--ontology", type=Path, default=folio_cache_file())
+    parser.add_argument("--prompt", type=Path, default=DEFAULT_TEMPLATE)
+    parser.add_argument("--passage-gold", type=Path, help="Document IDs to benchmark concept sets")
+    parser.add_argument("--claude-model", required=True)
+    parser.add_argument("--codex-model", required=True)
+    args = parser.parse_args()
+    documents = TypeAdapter(list[SpanDocument]).validate_json(args.documents.read_bytes())
+    gold = (
+        TypeAdapter(dict[str, set[str]]).validate_json(args.passage_gold.read_bytes())
+        if args.passage_gold
+        else {}
+    )
+    run_panel(
+        documents,
+        {
+            "claude": LookupClaudeRunner(args.claude_model),
+            "codex": LookupCodexRunner(args.codex_model),
+        },
+        ontology=args.ontology,
+        template=args.prompt.read_text(encoding="utf-8"),
+        output=args.output,
+        model_identities={"claude": args.claude_model, "codex": args.codex_model},
+        passage_gold=gold,
+    )
+
+
+if __name__ == "__main__":
+    main()

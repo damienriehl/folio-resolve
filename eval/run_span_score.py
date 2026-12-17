@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
+from functools import partial
 from pathlib import Path
 
 from folio_eval.resolve_labels import folio_cache_file
 from folio_eval.span_ontology import has_definition, immediate_neighbors, load_snapshot
 from folio_eval.span_schema import SpanAnnotation, SpanDocument
-from folio_eval.span_score import score_passages, score_spans
+from folio_eval.span_score import score_passage_report, score_spans
 from pydantic import TypeAdapter
 
 
@@ -48,7 +49,9 @@ def main() -> None:
         gold = TypeAdapter(dict[str, set[str]]).validate_json(args.passage_gold.read_bytes())
         if gold.keys() - by_id.keys():
             parser.error("unknown document IDs in passage gold")
-        result["passage_strict"] = score_passages(predicted, gold).to_json()
+        result["passage_strict"] = score_passage_report(
+            predicted, gold, partial(has_definition, graph)
+        )
     print(json.dumps(result, indent=2, sort_keys=True))
 
 

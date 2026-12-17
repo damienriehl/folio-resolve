@@ -1,0 +1,71 @@
+{
+  "cache": {
+    "job": {
+      "id": "a053b1a2-3794-453a-bb9f-ad40bfc6b6b5",
+      "status": "completed",
+      "created_at": "2026-05-25T15:45:13.384622Z",
+      "updated_at": "2026-05-25T15:47:27.761415Z",
+      "result": {
+        "annotations": [
+          {
+            "id": "5f11a981-9723-4810-a172-5f79726f1d6d",
+            "span": {
+              "start": 7,
+              "end": 35,
+              "text": "UNITED STATES DISTRICT COURT"
+            },
+            "concepts": [
+              {
+                "concept_text": "UNITED STATES DISTRICT COURT",
+                "folio_iri": "https://folio.openlegalstandard.org/RB7XcnatvzPCEMLISMA0Pnx",
+                "folio_label": "State Court",
+                "confidence": 0.5652,
+                "source": "llm",
+                "state": "confirmed"
+              }
+            ],
+            "state": "confirmed"
+          }
+        ],
+        "properties": [
+          {
+            "id": "8ef1ce31-260a-4e1a-8882-4734294a998e",
+            "property_text": "support",
+            "folio_iri": "https://folio.openlegalstandard.org/R9aTcuLVmH38aqd3WcPuzCT",
+            "folio_label": "supported",
+            "span": {
+              "start": 337,
+              "end": 344,
+              "text": "support"
+            },
+            "confidence": 0.6,
+            "source": "aho_corasick"
+          }
+        ],
+        "individuals": [
+          {
+            "id": "2cb78933-a47d-4de0-b263-3e5fc29c51b8",
+            "name": "LLC",
+            "mention_text": "LLC",
+            "span": {
+              "start": 139,
+              "end": 142,
+              "text": "LLC"
+            },
+            "class_links": [
+              {
+                "annotation_id": null,
+                "folio_iri": "https://folio.openlegalstandard.org/R7oBWHStfmqTLn2MypkW3Pj",
+                "folio_label": "Organization",
+                "relationship": "instance_of",
+                "confidence": 0.78
+              }
+            ],
+            "confidence": 0.78,
+            "source": "hybrid"
+          }
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,107 @@
+import json
+from pathlib import Path
+
+import pytest
+from folio_eval.concept_card import ConceptCard
+from folio_eval.enrich_job_export import enrich_job
+from folio_eval.panel_merge import merge_panel
+from folio_eval.span_schema import RejectedCandidate, SpanAnnotation, SpanDocument
+
+DOC = SpanDocument(document_id="example", document_type="motion", text="Excessive Force Claim")
+
+
+def card(iri):
+    return ConceptCard(iri, iri.title(), "A definition.", (), None, (), (), (), ("Branch",))
+
+
+def tag(layer, concept, start, end, **kwargs):
+    return SpanAnnotation(
+        document_id=DOC.document_id,
+        layer=layer,
+        concept=concept,
+        start=start,
+        end=end,
+        confidence=0.89,
+        **kwargs,
+    )
+
+
+def export(annotations):
+    return enrich_job(
+        DOC,
+        annotations,
+        card,
+        ontology_sha256="a" * 64,
+        is_class=lambda iri: iri in {"force", "court", "backup"},
+    )
+
+
+def test_nested_overlapping_spans_survive_merge_and_export():
+    rows = [
+        tag(
+            "class",
+            "force",
+            0,
+            21,
+            rejected_candidates=(
+                RejectedCandidate(concept="backup", reason="Broader.", sources=("left",)),
+            ),
+        ),
+        tag("property", "asserted", 16, 21),
+        tag("individual", "force", 10, 21),
+    ]
+    merged = merge_panel({"left": rows, "right": rows})
+    job = export(merged.tags)["cache"]["job"]
+    result = job["result"]
+    (cls,) = result["annotations"]
+    (prop,) = result["properties"]
+    (ind,) = result["individuals"]
+    assert [
+        (r["span"]["start"], r["span"]["end"], r["span"]["text"]) for r in (cls, prop, ind)
+    ] == [
+        (0, 21, "Excessive Force Claim"),
+        (16, 21, "Claim"),
+        (10, 21, "Force Claim"),
+    ]
+    assert ind["class_links"][0]["annotation_id"] == cls["id"]
+    assert ind["class_links"][0]["folio_iri"] == cls["concepts"][0]["folio_iri"]
+    assert cls["concepts"][0]["sources"] == ["left", "right"]
+    assert cls["concepts"][0]["confidence"] == pytest.approx(0.89)
+    assert cls["concepts"][1]["state"] == "backup"
+    assert cls["concepts"][1]["reason"] == "Broader."
+
+
+def test_export_contains_pinned_demo_structure_for_all_three_layers():
+    fixture = Path(__file__).parent / "fixtures/spanbench/rich_motion_structure.json"
+    expected = json.loads(fixture.read_text())
+    actual = export(
+        [
+            tag("class", "force", 0, 21),
+            tag("property", "asserted", 16, 21),
+            tag("individual", "court", 0, 9),
+        ]
+    )
+
+    def assert_shape(reference, value):
+        if isinstance(reference, dict):
+            assert reference.keys() <= value.keys()
+            for name, item in reference.items():
+                assert_shape(item, value[name])
+        elif isinstance(reference, list):
+            assert len(value) == len(reference)
+            for item, target in zip(reference, value, strict=True):
+                assert_shape(item, target)
+        elif reference is not None:
+            assert type(reference) is type(value)
+
+    assert_shape(expected, actual)
+    job = actual["cache"]["job"]
+    assert job["status"] == "completed"
+    assert job["result"]["canonical_text"]["full_text"] == DOC.text
+    assert job["result"]["individuals"][0]["class_links"][0]["folio_iri"] == "court"
+    assert job["result"]["individuals"][0]["class_links"][0]["annotation_id"] is None
+
+
+def test_individual_requires_resolvable_class_link():
+    with pytest.raises(ValueError, match="unresolved individual class"):
+        export([tag("individual", "asserted", 16, 21)])

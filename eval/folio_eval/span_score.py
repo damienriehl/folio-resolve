@@ -185,7 +185,10 @@ def project_passages(annotations: Iterable[SpanAnnotation]) -> dict[str, set[str
 
 def score_passages(predicted: Iterable[SpanAnnotation], gold: Mapping[str, Set[str]]) -> Counts:
     """Use strict concept sets on the specified benchmark cohort."""
-    projected = project_passages(predicted)
+    return _score_passage_sets(project_passages(predicted), gold)
+
+
+def _score_passage_sets(projected: Mapping[str, set[str]], gold: Mapping[str, Set[str]]) -> Counts:
     tp = fp = fn = 0
     for document_id, expected in gold.items():
         actual = projected.get(document_id, set())
@@ -193,3 +196,28 @@ def score_passages(predicted: Iterable[SpanAnnotation], gold: Mapping[str, Set[s
         fp += len(actual - expected)
         fn += len(expected - actual)
     return Counts(tp, fp, fn)
+
+
+def score_passage_report(
+    predicted: Iterable[SpanAnnotation],
+    gold: Mapping[str, Set[str]],
+    defined: Callable[[str], bool],
+) -> dict[str, object]:
+    """Report the strict passage projection with the same definition split as span scores."""
+    projected = project_passages(predicted)
+    definition = cache(defined)
+    result: dict[str, object] = {"overall": _score_passage_sets(projected, gold).to_json()}
+    result["by_definition"] = {
+        label: _score_passage_sets(
+            {
+                key: {iri for iri in values if definition(iri) == include}
+                for key, values in projected.items()
+            },
+            {
+                key: {iri for iri in values if definition(iri) == include}
+                for key, values in gold.items()
+            },
+        ).to_json()
+        for label, include in (("has_definition", True), ("no_definition", False))
+    }
+    return result
