@@ -122,3 +122,17 @@ def test_two_french_alternate_labels_stay_in_translations(snapshot):
     card = concept_card(graph, PREFIX + "Rfull")
     assert card.translations == (("fr", "Première traduction"), ("fr", "Une traduction longue"))
     assert card.synonyms == ("Another term",)
+
+
+def test_english_regional_alternate_label_is_a_synonym(snapshot):
+    snapshot.write_text(
+        snapshot.read_text().replace(
+            "<skos:altLabel>Another term</skos:altLabel>",
+            '<skos:altLabel xml:lang="en-GB">Legal demand</skos:altLabel>',
+        ),
+        encoding="utf-8",
+    )
+    graph, _ = load_snapshot(snapshot)
+    card = concept_card(graph, PREFIX + "Rfull")
+    assert card.synonyms == ("Legal demand",)
+    assert card.translations == (("fr", "Une traduction longue"),)

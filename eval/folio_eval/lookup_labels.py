@@ -20,6 +20,7 @@ class ExactLabelLookup:
                 if normalized:
                     entries = self._labels.setdefault(normalized.casefold(), {})
                     entries.setdefault(entry.iri, set()).add(normalized)
+        self.max_label_length = max(map(len, self._labels), default=0)
 
     def matches(self, query: str) -> list[tuple[str, bool]]:
         """Return matching IRIs and whether the match also preserves case."""

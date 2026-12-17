@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 from folio_eval.panel_tag import collect_panel, parse_panel_reply
@@ -81,8 +82,19 @@ def test_unlocatable_tag_drops_individually_logs_and_continues(tmp_path, caplog)
         ),
         ("🙂 Claim", "Claim", "", "", (2, 7, "Claim")),
         ("Unique Claim!", "Claim", "wrong context", "!", (7, 12, "Claim")),
+        ("A\t  Claim!", " Claim", "A ", "!", (3, 9, " Claim")),
+        ("!Claim  \tB", "Claim ", "!", " B", (1, 7, "Claim ")),
+        ("A  Claim!", " Claim", "A ", "!", (2, 8, " Claim")),
+        ("counterclaim; claim", "claim", "", "", (14, 19, "claim")),
+        ("counterclaim; claim", "claim", "", ";", (14, 19, "claim")),
+        ("é§ 12!", "§ 12", "", "", (1, 5, "§ 12")),
+        ("(c)é!", "(c)", "", "", (0, 3, "(c)")),
     ],
-    ids=["line-wrap", "normalized-context", "astral", "unique-quote"],
+    ids=[
+        "line-wrap", "normalized-context", "astral", "unique-quote",
+        "leading-whitespace", "trailing-whitespace", "exact-whitespace",
+        "only-whole-word", "skip-invalid-context", "leading-punctuation", "trailing-punctuation",
+    ],
 )
 def test_located_offset_slices_original_source(text, quote, before, after, expected):
     proposed = {**TAG, "quote": quote, "before": before, "after": after}
@@ -102,6 +114,41 @@ def test_one_tag_locates_only_the_contextual_occurrence():
     )
     (tag,) = result.tags
     assert (tag.start, tag.end, tag.text) == (20, 25, "Claim")
+
+
+@pytest.mark.parametrize("before", ["", "wrong context"])
+def test_quote_only_fallback_counts_all_whitespace_equivalent_occurrences(before):
+    doc = document(text="force\nclaim; force claim")
+    proposed = {**TAG, "quote": "force claim", "before": before}
+    result = parse_panel_reply(
+        RunnerReply(json.dumps({"tags": [proposed]})), doc, "first", concept_exists
+    )
+    assert not result.tags
+    assert result.dropped_ambiguous == 1
+
+
+@pytest.mark.parametrize(
+    ("text", "quote", "before", "after"),
+    [
+        ("counterclaim", "claim", "", ""),
+        ("counterclaim", "claim", "counter", ""),
+        ("a\ncounterclaim", "claim", "a counter", ""),
+        ("claimothèque", "claim", "", "othèque"),
+        ("éclaim", "claim", "é", ""),
+        ("e\u0301claim", "claim", "e\u0301", ""),
+    ],
+    ids=["quote-only", "exact-context", "normalized-context", "right-edge", "unicode", "mark"],
+)
+def test_inside_a_word_is_unlocatable_even_with_context(text, quote, before, after):
+    proposed = {**TAG, "quote": quote, "before": before, "after": after}
+    result = parse_panel_reply(
+        RunnerReply(json.dumps({"tags": [proposed]})),
+        document(text=text),
+        "first",
+        concept_exists,
+    )
+    assert not result.tags
+    assert result.dropped_unlocatable == 1
 
 
 def test_nested_quotes_both_locate():
@@ -162,6 +209,10 @@ def ontology_file(tmp_path):
       xmlns:skos="http://www.w3.org/2004/02/skos/core#">
       <owl:Class rdf:about="https://folio.openlegalstandard.org/Rclaim">
         <rdfs:label>Claim</rdfs:label><skos:definition>A legal claim.</skos:definition>
+      </owl:Class>
+      <owl:Class rdf:about="https://folio.openlegalstandard.org/Rsection">
+        <rdfs:label>§ 12</rdfs:label>
+        <skos:altLabel>Rule (c)</skos:altLabel>
       </owl:Class>
       <owl:Class rdf:about="https://folio.openlegalstandard.org/Rplea">
         <rdfs:label>Plea</rdfs:label>
@@ -275,6 +326,19 @@ def test_inline_candidates_rank_full_label_matches_deduplicate_and_cap(ontology_
     )
 
 
+@pytest.mark.parametrize("text", ["§ 12", "See (§\n12), then", "See Rule (c)."])
+def test_inline_candidate_labels_keep_edge_punctuation(ontology_file, text):
+    from folio_eval.lookup_labels import ExactLabelLookup
+    from folio_eval.panel_tag import inline_candidates
+    from folio_eval.span_ontology import load_snapshot
+
+    graph, _ = load_snapshot(ontology_file)
+    labels = ExactLabelLookup(graph)
+    iri = "https://folio.openlegalstandard.org/Rsection"
+    assert labels.matches("§ 12") == [(iri, True)]
+    assert [row.card.iri for row in inline_candidates(labels, text)] == [iri]
+
+
 @pytest.mark.parametrize("inline_source", ["codex", "claude"])
 def test_cli_inline_is_tool_free_and_restricts_tags_and_rejections(
     ontology_file, tmp_path, monkeypatch, inline_source
@@ -374,6 +438,98 @@ def test_reported_error_with_zero_tags_retries_only_failed_source(tmp_path):
     assert len(good.prompts) == len(empty.prompts) == 1
     assert resumed.replies["second"].succeeded
     assert not resumed.replies["second"].tags
+
+
+def test_all_unlocatable_vote_retries_only_that_source_and_reports_partial_coverage(
+    ontology_file, tmp_path
+):
+    from run_panel_tag import run_panel
+
+    claim = {**TAG, "concept": "https://folio.openlegalstandard.org/Rclaim"}
+    other = {**claim, "quote": "Other"}
+    output = tmp_path / "out"
+    good = FakeRunner(claim)
+
+    def run(peer):
+        run_panel(
+            [document(text="Claim")],
+            {"a": good, "b": peer},
+            ontology=ontology_file,
+            template=TEMPLATE,
+            output=output,
+            model_identities={"a": "fake", "b": "fake"},
+            passage_gold={"doc-0": {claim["concept"]}},
+        )
+        return json.loads((output / "panel-report.json").read_text())
+
+    report = run(FakeRunner(other))
+    assert report["coverage"] == {"complete": 0, "total": 1}
+    assert report["documents"]["doc-0"]["agreement"] is None
+    assert {report["agreement"][key] for key in ("tp", "fp", "fn")} == {0}
+    replies = report["documents"]["doc-0"]["replies"]
+    assert not replies["b"]["succeeded"] and replies["b"]["error"] == "no_usable_tags"
+    assert replies["b"]["location_coverage"] == {"located": 0, "returned": 1}
+    assert report["passage_strict"]["models"]["b"]["overall"]["fn"] == 0
+
+    mixed = FakeRunner([other, claim])
+    report = run(mixed)
+    assert len(good.prompts) == len(mixed.prompts) == 1
+    assert report["coverage"] == {"complete": 1, "total": 1}
+    assert report["agreement"]["tp"] == 1
+    replies = report["documents"]["doc-0"]["replies"]
+    assert replies["b"]["succeeded"] and replies["b"]["error"] is None
+    assert replies["b"]["location_coverage"] == {"located": 1, "returned": 2}
+    assert report["location_coverage_by_source"] == {
+        "a": {"located": 1, "returned": 1},
+        "b": {"located": 1, "returned": 2},
+    }
+
+
+def test_relocate_checkpoint_written_by_730cfed_with_inline_candidates(ontology_file, tmp_path):
+    import hashlib
+
+    from run_panel_tag import run_panel
+
+    doc = document(text="§ 12 Claim")
+    fixture = Path(__file__).parent / "fixtures/spanbench/panel_checkpoint_730cfed.json"
+    checkpoint_dir = tmp_path / "checkpoints"
+    checkpoint_dir.mkdir()
+    path = checkpoint_dir / f"{hashlib.sha256(doc.document_id.encode()).hexdigest()}.json"
+    path.write_bytes(fixture.read_bytes())
+
+    first, second = FakeRunner(stop_after=0), FakeRunner(stop_after=0)
+    kwargs = {
+        "ontology": ontology_file,
+        "template": TEMPLATE,
+        "output": tmp_path,
+        "model_identities": {"a": "fake", "b": "fake"},
+        "passage_gold": {},
+        "lookup_modes": {"a": "inline"},
+        "relocate": True,
+    }
+    run_panel([doc], {"a": first, "b": second}, **kwargs)
+    report_path = tmp_path / "panel-report.json"
+    first_report = report_path.read_bytes()
+    first_checkpoint = path.read_bytes()
+    (job_path,) = (tmp_path / "jobs").glob("*.json")
+    first_job = job_path.read_bytes()
+    report = json.loads(first_report)
+    assert report["coverage"] == {"complete": 0, "total": 1}
+    replies = report["documents"]["doc-0"]["replies"]
+    assert replies["a"]["located"] == 1 and replies["a"]["succeeded"]
+    assert replies["b"]["located"] == 0 and not replies["b"]["succeeded"]
+    before = json.loads(fixture.read_bytes())["replies"]
+    after = json.loads(path.read_bytes())["replies"]
+    assert {name: reply["raw_reply"] for name, reply in before.items()} == {
+        name: reply["raw_reply"] for name, reply in after.items()
+    }
+    run_panel([doc], {"a": first, "b": second}, **kwargs)
+    assert report_path.read_bytes() == first_report
+    assert path.read_bytes() == first_checkpoint
+    assert job_path.read_bytes() == first_job
+    assert list((tmp_path / "jobs").glob("*.json")) == [job_path]
+    with pytest.raises(ValueError, match="checkpoint input changed"):
+        run_panel([doc], {"a": first, "b": second}, **{**kwargs, "template": TEMPLATE + " changed"})
 
 
 def test_fake_panel_end_to_end_writes_jobs_and_definition_split(ontology_file, tmp_path):

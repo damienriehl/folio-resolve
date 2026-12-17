@@ -339,7 +339,7 @@ def publish_verdict_check(
         originals = by_doc.get(document.document_id)
         if not originals:
             continue
-        display = []
+        display: dict[SpanKey, SpanAnnotation] = {}
         review_reasons = {}
         review_keys = []
         for key, original in sorted(originals.items()):
@@ -366,14 +366,22 @@ def publish_verdict_check(
                 }
             )
             review_keys.append({"original": original.key, "display": tag.key})
-            if tag.key not in review_reasons:
-                display.append(tag)
+            previous = display.get(tag.key)
+            if previous is None:
+                display[tag.key] = tag
                 review_reasons[tag.key] = " ".join(reasons[key])
             else:
+                display[tag.key] = previous.model_copy(
+                    update={
+                        "rejected_candidates": tuple(
+                            dict.fromkeys((*previous.rejected_candidates, *tag.rejected_candidates))
+                        )
+                    }
+                )
                 review_reasons[tag.key] += " " + " ".join(reasons[key])
         job = enrich_job(
             document,
-            display,
+            display.values(),
             lookup,
             ontology_sha256=ontology_sha256,
             is_class=is_class,

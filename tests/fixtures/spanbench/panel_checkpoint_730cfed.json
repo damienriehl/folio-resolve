@@ -1,0 +1,56 @@
+{
+  "document_id": "doc-0",
+  "fingerprint": "5ef333907e11a807ab5668f1870721e893ea8276a288f2cef5a4751f06d77e7a",
+  "replies": {
+    "a": {
+      "dropped_ambiguous": 0,
+      "dropped_outside_candidates": 0,
+      "dropped_outside_narrative": 0,
+      "dropped_outside_rejected_candidates": 0,
+      "dropped_unknown_concept": 0,
+      "dropped_unlocatable": 0,
+      "error": null,
+      "raw_reply": "{\"tags\": [{\"quote\": \"Claim\", \"before\": \"\", \"after\": \"\", \"layer\": \"class\", \"concept\": \"https://folio.openlegalstandard.org/Rclaim\", \"confidence\": 0.83, \"reason\": \"This heading describes a claim.\", \"rejected_candidates\": []}]}",
+      "tags": [
+        {
+          "concept": "https://folio.openlegalstandard.org/Rclaim",
+          "confidence": 0.83,
+          "document_id": "doc-0",
+          "end": 10,
+          "final_concept": null,
+          "layer": "class",
+          "lineage": [
+            {
+              "reason": "This heading describes a claim.",
+              "source": "a",
+              "stage": "panel_tag"
+            }
+          ],
+          "rejected_candidates": [],
+          "review_priority": null,
+          "reviewer_verdict": "unreviewed",
+          "sources": [
+            "a"
+          ],
+          "start": 5,
+          "text": "Claim"
+        }
+      ],
+      "tags_returned": 1,
+      "unknown_concepts": 0
+    },
+    "b": {
+      "dropped_ambiguous": 0,
+      "dropped_outside_candidates": 0,
+      "dropped_outside_narrative": 0,
+      "dropped_outside_rejected_candidates": 0,
+      "dropped_unknown_concept": 0,
+      "dropped_unlocatable": 1,
+      "error": null,
+      "raw_reply": "{\"tags\": [{\"quote\": \"Other\", \"before\": \"\", \"after\": \"\", \"layer\": \"class\", \"concept\": \"https://folio.openlegalstandard.org/Rclaim\", \"confidence\": 0.83, \"reason\": \"This heading describes a claim.\", \"rejected_candidates\": []}]}",
+      "tags": [],
+      "tags_returned": 1,
+      "unknown_concepts": 0
+    }
+  }
+}

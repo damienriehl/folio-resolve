@@ -160,10 +160,14 @@ def concept_card(graph: FOLIO, iri: str, *, include_property_path: bool = False)
 def _card(
     entry: OWLClass | OWLObjectProperty, cls: OWLClass | None, path: tuple[str, ...], graph: FOLIO
 ) -> ConceptCard:
-    translated = tagged_alt_labels(graph, entry.iri)
-    other_labels = {_clean(label) for _, label in translated} | {
-        _clean(cls.hidden_label) if cls else ""
-    }
+    translations = tuple(
+        sorted(
+            (lang, label.strip())
+            for lang, label in tagged_alt_labels(graph, entry.iri)
+            if lang.lower().split("-", 1)[0] != "en" and label.strip()
+        )
+    )
+    other_labels = {label for _, label in translations} | {_clean(cls.hidden_label) if cls else ""}
     return ConceptCard(
         iri=entry.iri,
         preferred_label=_clean(entry.preferred_label) or _clean(entry.label) or entry.iri,
@@ -173,13 +177,7 @@ def _card(
         ),
         hidden_label=(_clean(cls.hidden_label) or None) if cls else None,
         examples=_ordered_text(entry.examples),
-        translations=tuple(
-            sorted(
-                (lang, label.strip())
-                for lang, label in translated
-                if lang.lower().split("-", 1)[0] != "en" and label.strip()
-            )
-        ),
+        translations=translations,
         cross_references=_ordered_text([*cls.see_also, cls.is_defined_by or ""]) if cls else (),
         parent_path=tuple(_entry_label(graph, parent) for parent in path),
     )

@@ -75,8 +75,12 @@ def run_panel(
     tp = fp = fn = 0
     with lookup_workspace(ontology, output) as cwd:
         graph, digest = load_snapshot(cwd / "FOLIO.owl")
-        candidate_lookup = (
-            partial(inline_candidates, ExactLabelLookup(graph)) if inline_sources else None
+        labels = ExactLabelLookup(graph) if inline_sources else None
+        candidate_lookup = partial(inline_candidates, labels) if labels is not None else None
+        legacy_candidate_lookup = (
+            partial(inline_candidates, labels, preserve_edge_punctuation=False)
+            if labels is not None and relocate
+            else None
         )
 
         def is_class(iri: str) -> bool:
@@ -101,6 +105,7 @@ def run_panel(
             narrative_sources=narrative_sources,
             inline_sources=inline_sources,
             candidate_lookup=candidate_lookup,
+            legacy_candidate_lookup=legacy_candidate_lookup,
             relocate=relocate,
         ):
             document = by_id[collected.document_id]
@@ -132,6 +137,10 @@ def run_panel(
                 tag_counts_by_source[name].update(tag_counts)
                 replies[name] = {
                     **tag_counts,
+                    "location_coverage": {
+                        "located": tag_counts["located"],
+                        "returned": tag_counts["tags_returned"],
+                    },
                     "tag_count": len(reply.tags),
                     "succeeded": reply.succeeded,
                     "error": reply.error,
@@ -151,6 +160,10 @@ def run_panel(
             "agreement": Counts(tp, fp, fn).to_json(),
             "coverage": {"complete": len(complete), "total": len(documents)},
             "tag_counts_by_source": tag_counts_by_source,
+            "location_coverage_by_source": {
+                name: {"located": counts["located"], "returned": counts["tags_returned"]}
+                for name, counts in tag_counts_by_source.items()
+            },
             "documents": per_document,
             "passage_strict": {
                 "models": {

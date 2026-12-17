@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Callable, Iterable, Mapping
 from functools import cache
@@ -185,7 +186,17 @@ def enrich_job(
                 }
             )
 
-    job_id = _id((review_set, document.document_id))
+    span_annotations = [tag.model_dump(mode="json") for tag in ordered]
+    review_input = (
+        review_set,
+        document.document_type,
+        ontology_sha256,
+        span_annotations,
+        sorted((review_reasons or {}).items()),
+    )
+    text_digest = hashlib.sha256(document.text.encode()).hexdigest()
+    review_digest = hashlib.sha256(json.dumps(review_input, sort_keys=True).encode()).hexdigest()
+    job_id = _id((document.document_id, text_digest, review_digest))
     return {
         "cache": {
             "jobId": job_id,
@@ -213,7 +224,7 @@ def enrich_job(
                         "ontology_sha256": ontology_sha256,
                         "enrich_revision": ENRICH_REVISION,
                         "span_offset_unit": "utf16",
-                        "span_annotations": [tag.model_dump(mode="json") for tag in ordered],
+                        "span_annotations": span_annotations,
                     },
                 },
             },

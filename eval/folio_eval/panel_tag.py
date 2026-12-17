@@ -12,10 +12,12 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cached_property
+from itertools import islice, product
 from pathlib import Path
 from textwrap import shorten
 from typing import TYPE_CHECKING, Annotated, Any, Literal
@@ -70,19 +72,43 @@ class InlineCandidate:
 
 
 def inline_candidates(
-    labels: ExactLabelLookup, text: str, *, limit: int = INLINE_CANDIDATE_LIMIT
+    labels: ExactLabelLookup,
+    text: str,
+    *,
+    limit: int = INLINE_CANDIDATE_LIMIT,
+    preserve_edge_punctuation: bool = True,
 ) -> tuple[InlineCandidate, ...]:
     """Rank by matched phrase length, matching case, first occurrence, and IRI."""
     from .concept_card import concept_card
 
     words = list(_WORD.finditer(text))
+    starts: list[tuple[int, ...]] = [(word.start(),) for word in words]
+    ends: list[tuple[int, ...]] = [(word.end(),) for word in words]
+    if preserve_edge_punctuation:
+        # Include punctuation from the gaps on both sides of each word.
+        for i, word in enumerate(words):
+            prev_end = words[i - 1].end() if i else 0
+            next_start = words[i + 1].start() if i + 1 < len(words) else len(text)
+            starts[i] += tuple(
+                islice(
+                    (j for j in range(word.start() - 1, prev_end - 1, -1) if not text[j].isspace()),
+                    labels.max_label_length,
+                )
+            )
+            ends[i] += tuple(
+                islice(
+                    (j + 1 for j in range(word.end(), next_start) if not text[j].isspace()),
+                    labels.max_label_length,
+                )
+            )
     best: dict[str, tuple[int, bool, int]] = {}
-    for i, first in enumerate(words):
-        for length, last in enumerate(words[i : i + 6], 1):
-            for iri, case_matches in labels.matches(text[first.start() : last.end()]):
-                rank = (-length, not case_matches, first.start())
-                if iri not in best or rank < best[iri]:
-                    best[iri] = rank
+    for i, first in enumerate(starts):
+        for length, last in enumerate(ends[i : i + 6], 1):
+            for start, end in product(first, last):
+                for iri, case_matches in labels.matches(text[start:end]):
+                    rank = (-length, not case_matches, start)
+                    if iri not in best or rank < best[iri]:
+                        best[iri] = rank
     graph = labels.graph
     return tuple(
         InlineCandidate(
@@ -134,13 +160,33 @@ class _Proposal(SpanRecord):
     error: object = None
 
 
-def _unique_match(text: str, phrase: str) -> int | _LocationFailure:
-    start = text.find(phrase)
-    if start == -1:
+def _word_character(char: str) -> bool:
+    return char.isalnum() or char == "_" or unicodedata.category(char).startswith("M")
+
+
+def _quote_matches(
+    text: str, before: str, quote: str, after: str
+) -> Iterator[tuple[int, int]]:
+    phrase = before + quote + after
+    edge_starts_word = _word_character(quote[0])
+    edge_ends_word = _word_character(quote[-1])
+    match = text.find(phrase)
+    while match != -1:
+        start = match + len(before)
+        end = start + len(quote)
+        if not (
+            (edge_starts_word and start > 0 and _word_character(text[start - 1]))
+            or (edge_ends_word and end < len(text) and _word_character(text[end]))
+        ):
+            yield start, end
+        match = text.find(phrase, match + 1)
+
+
+def _unique_match(matches: Iterator[tuple[int, int]]) -> tuple[int, int] | _LocationFailure:
+    first = next(matches, None)
+    if first is None:
         return "unlocatable"
-    if text.find(phrase, start + 1) != -1:
-        return "ambiguous"
-    return start
+    return first if next(matches, None) is None else "ambiguous"
 
 
 @dataclass(frozen=True)
@@ -162,33 +208,37 @@ class _SpanLocator:
         if not tag.quote.strip():
             return "unlocatable"
 
-        match = _unique_match(self.text, tag.before + tag.quote + tag.after)
-        if isinstance(match, int):
-            start = match + len(tag.before)
-            return start, start + len(tag.quote)
-        if match == "ambiguous":
-            return match
-
-        text, offsets = self.normalized
         before, quote, after = (
             _WHITESPACE.sub(" ", part) for part in (tag.before, tag.quote, tag.after)
         )
-        # If a whitespace run crosses a quote boundary, include it in the source slice.
-        if before.endswith(" ") and quote.startswith(" "):
-            before = before[:-1]
-        if quote.endswith(" ") and after.startswith(" "):
-            after = after[1:]
-        match = _unique_match(text, before + quote + after)
-        if isinstance(match, int):
-            start = match + len(before)
-            return offsets[start], offsets[start + len(quote)]
-        if match == "ambiguous":
-            return match
+        if tag.before or tag.after:
+            exact = _unique_match(_quote_matches(self.text, tag.before, tag.quote, tag.after))
+            if exact != "unlocatable":
+                return exact
+            contextual = _unique_match(self._normalized_matches(before, quote, after))
+            if contextual != "unlocatable":
+                return contextual
 
-        match = _unique_match(text, quote)
-        if isinstance(match, int):
-            return offsets[match], offsets[match + len(quote)]
-        return match
+        return _unique_match(self._normalized_matches("", quote, ""))
+
+    def _normalized_matches(
+        self, before: str, quote: str, after: str
+    ) -> Iterator[tuple[int, int]]:
+        text, offsets = self.normalized
+        leading_space = quote.startswith(" ")
+        trailing_space = quote.endswith(" ")
+        shared_start = before.endswith(" ") and leading_space
+        shared_end = after.startswith(" ") and trailing_space
+        for start, end in _quote_matches(
+            text, before[:-1] if shared_start else before, quote, after[1:] if shared_end else after
+        ):
+            # Use only the whitespace next to the quote's content. If the context
+            # also needs a space, the source run must have room for both.
+            lo = offsets[start + 1] - 1 if leading_space else offsets[start]
+            hi = offsets[end - 1] + 1 if trailing_space else offsets[end]
+            if (shared_start and lo == offsets[start]) or (shared_end and hi == offsets[end]):
+                continue
+            yield lo, hi
 
 
 class PanelReply(SpanRecord):
@@ -206,7 +256,7 @@ class PanelReply(SpanRecord):
 
     @property
     def succeeded(self) -> bool:
-        return self.error is None
+        return self.error is None and (bool(self.tags) or self.tags_returned == 0)
 
     def tag_counts(self) -> dict[str, int]:
         return {
@@ -299,6 +349,7 @@ def parse_panel_reply(
     return PanelReply(
         tags=tuple(tags),
         unknown_concepts=unknown + unknown_candidates,
+        error="no_usable_tags" if parsed.tags and not tags else None,
         raw_reply=reply.events,
         tags_returned=len(parsed.tags),
         dropped_unlocatable=unlocatable,
@@ -310,17 +361,8 @@ def parse_panel_reply(
     )
 
 
-def _read_checkpoint(
-    path: Path, fingerprint: str, document_id: str, runners: Mapping[str, Runner]
-) -> PanelDocument:
-    checkpoint = PanelDocument.model_validate_json(path.read_bytes())
-    if (
-        checkpoint.fingerprint != fingerprint
-        or checkpoint.document_id != document_id
-        or checkpoint.replies.keys() - runners.keys()
-    ):
-        raise ValueError(f"checkpoint input changed for {document_id}")
-    return checkpoint
+def _fingerprint(parts: list[object]) -> str:
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
 
 
 def collect_panel(
@@ -336,6 +378,7 @@ def collect_panel(
     narrative_sources: NarrativeSources | None = None,
     inline_sources: Set[str] = frozenset(),
     candidate_lookup: Callable[[str], Sequence[InlineCandidate]] | None = None,
+    legacy_candidate_lookup: Callable[[str], Sequence[InlineCandidate]] | None = None,
     relocate: bool = False,
 ) -> Iterator[PanelDocument]:
     if len(runners) != 2 or template.count("{document_json}") != 1:
@@ -370,28 +413,28 @@ def collect_panel(
             )
             prompt += narrative_instructions
         inline_prompt = ""
-        candidate_iris = None
+        inline_prefix = ""
+        candidates: Sequence[InlineCandidate] = ()
         # Preserve existing MCP checkpoint fingerprints. Bind inline checkpoints to the
         # sources that used the table and the exact prompt they received.
         fingerprint_parts: list[object] = [CHECKPOINT_VERSION, prompt, ontology_sha256, identities]
         if inline_sources and candidate_lookup is not None:
             candidates = candidate_lookup(document.text)
-            candidate_iris = frozenset(row.card.iri for row in candidates)
             inline_template = (
                 template.replace("{lookup_instructions}", _INLINE_GUIDANCE)
                 if "{lookup_instructions}" in template
                 else _INLINE_GUIDANCE + "\n\n" + template
             )
-            inline_prompt = (
+            inline_prefix = (
                 inline_template.replace("{document_json}", document_json)
                 + narrative_instructions
                 + "\n\n"
-                + _candidate_table(candidates)
             )
-            fingerprint_parts.extend([sorted(inline_sources), inline_prompt])
-        fingerprint = hashlib.sha256(
-            json.dumps(fingerprint_parts, sort_keys=True).encode()
-        ).hexdigest()
+            inline_prompt = inline_prefix + _candidate_table(candidates)
+            fingerprint_parts.append(sorted(inline_sources))
+        fingerprint = _fingerprint(
+            [*fingerprint_parts, inline_prompt] if inline_sources else fingerprint_parts
+        )
         file_key = hashlib.sha256(document.document_id.encode()).hexdigest()
         path = checkpoint_dir / f"{file_key}.json"
 
@@ -402,11 +445,28 @@ def collect_panel(
             fcntl.flock(lock, fcntl.LOCK_EX)
             if relocate and not path.exists():
                 raise ValueError(f"no stored panel checkpoint for {document.document_id}")
-            replies = (
-                _read_checkpoint(path, fingerprint, document.document_id, runners).replies
-                if path.exists()
-                else {}
-            )
+            replies = {}
+            if path.exists():
+                checkpoint = PanelDocument.model_validate_json(path.read_bytes())
+                if (
+                    checkpoint.fingerprint != fingerprint
+                    and relocate
+                    and inline_sources
+                    and legacy_candidate_lookup is not None
+                ):
+                    # Reconstruct the table (and candidate allowlist) the stored replies saw.
+                    candidates = legacy_candidate_lookup(document.text)
+                    fingerprint = _fingerprint(
+                        [*fingerprint_parts, inline_prefix + _candidate_table(candidates)]
+                    )
+                if (
+                    checkpoint.fingerprint != fingerprint
+                    or checkpoint.document_id != document.document_id
+                    or checkpoint.replies.keys() - runners.keys()
+                ):
+                    raise ValueError(f"checkpoint input changed for {document.document_id}")
+                replies = checkpoint.replies
+            candidate_iris = frozenset(row.card.iri for row in candidates)
             for source, run in sorted(runners.items()):
                 previous = replies.get(source)
                 if relocate:

@@ -105,3 +105,27 @@ def test_export_contains_pinned_demo_structure_for_all_three_layers():
 def test_individual_requires_resolvable_class_link():
     with pytest.raises(ValueError, match="unresolved individual class"):
         export([tag("individual", "asserted", 16, 21)])
+
+
+def test_export_job_id_changes_with_tag_set_text_and_review_input():
+    claim = tag("class", "force", 16, 21)
+    extra = tag("class", "court", 0, 9)
+
+    def job_id(tags, document=DOC, **kwargs):
+        cache = enrich_job(
+            document,
+            tags,
+            card,
+            ontology_sha256="a" * 64,
+            is_class=lambda _: True,
+            **kwargs,
+        )["cache"]
+        assert cache["jobId"] == cache["job"]["id"]
+        return cache["jobId"]
+
+    original = job_id([claim, extra])
+    assert job_id(iter([extra, claim])) == original
+    assert job_id([claim]) != original
+    assert job_id([claim, extra], DOC.model_copy(update={"text": DOC.text + "."})) != original
+    assert job_id([claim, extra], review_reasons={claim.key: "Read this again."}) != original
+    assert job_id([claim, extra], review_set="Another review") != original

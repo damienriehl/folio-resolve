@@ -2,8 +2,8 @@ import json
 
 import pytest
 from folio_eval.concept_card import ConceptCard
-from folio_eval.span_schema import LineageStep, SpanAnnotation, SpanDocument
-from folio_eval.verdict_check import check_verdicts, publish_verdict_check
+from folio_eval.span_schema import LineageStep, RejectedCandidate, SpanAnnotation, SpanDocument
+from folio_eval.verdict_check import VerdictQuestion, check_verdicts, publish_verdict_check
 from folio_eval.verifier_collect import RunnerReply
 
 DOC = SpanDocument(
@@ -133,6 +133,41 @@ def test_definition_conflict_preserves_reason_in_the_review_job(tmp_path):
         step["action"] == "questioned" and "pending request" in step["reasoning"]
         for step in row["lineage"]
     )
+
+
+def test_coalesced_swap_and_confirmation_keep_both_tags_backups_and_reasons(tmp_path):
+    swapped = tag(concept="a", action="swapped", final="b", agreed=True).model_copy(
+        update={"rejected_candidates": (RejectedCandidate(concept="d", reason="First reason."),)}
+    )
+    confirmed = tag(concept="b").model_copy(
+        update={
+            "rejected_candidates": (
+                RejectedCandidate(concept="d", reason="Second reason.", sources=("second",)),
+                RejectedCandidate(concept="d", reason="First reason.", sources=("first",)),
+                RejectedCandidate(concept="e", reason="Distinct backup."),
+            )
+        }
+    )
+    publish_verdict_check(
+        [DOC],
+        [
+            VerdictQuestion("agreed_override", (swapped,), "Revisit the swap."),
+            VerdictQuestion("definition_conflict", (confirmed,), "Revisit the confirmation."),
+        ],
+        tmp_path,
+        card,
+        ontology_sha256=HASH,
+        is_class=lambda _: True,
+    )
+    (path,) = (tmp_path / "jobs").glob("*.json")
+    (row,) = json.loads(path.read_text())["cache"]["job"]["result"]["annotations"]
+    assert row["concepts"][0]["folio_iri"] == "b"
+    backups = {concept["folio_iri"]: concept for concept in row["concepts"][1:]}
+    assert set(backups) == {"a", "d", "e"}
+    assert backups["d"]["reason"] == "First reason. / Second reason."
+    assert backups["d"]["sources"] == ["first", "second"]
+    assert backups["e"]["reason"] == "Distinct backup."
+    assert row["review_reason"] == "Revisit the swap. Revisit the confirmation."
 
 
 def test_distinct_phrases_cannot_be_reported_as_one_inconsistency(tmp_path):
