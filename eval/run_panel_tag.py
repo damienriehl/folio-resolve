@@ -45,6 +45,7 @@ def run_panel(
     per_document: dict[str, object] = {}
     predictions: dict[str, list[SpanAnnotation]] = {source: [] for source in runners}
     merged_tags: list[SpanAnnotation] = []
+    complete: set[str] = set()
     tp = fp = fn = 0
     with lookup_workspace(ontology, output) as cwd:
         graph, digest = load_snapshot(cwd / "FOLIO.owl")
@@ -72,12 +73,15 @@ def run_panel(
             document = by_id[collected.document_id]
             votes = {name: reply.tags for name, reply in collected.replies.items()}
             result = merge_panel(votes)
-            tp += result.agreement.tp
-            fp += result.agreement.fp
-            fn += result.agreement.fn
-            merged_tags.extend(result.tags)
-            for source, tags in votes.items():
-                predictions[source].extend(tags)
+            paired = all(reply.succeeded for reply in collected.replies.values())
+            if paired:
+                complete.add(document.document_id)
+                tp += result.agreement.tp
+                fp += result.agreement.fp
+                fn += result.agreement.fn
+                merged_tags.extend(result.tags)
+                for source, tags in votes.items():
+                    predictions[source].extend(tags)
             job = enrich_job(
                 document,
                 result.tags,
@@ -89,10 +93,11 @@ def run_panel(
             job_id = job["cache"]["jobId"]
             _atomic_write(output / "jobs" / f"{job_id}.json", job)
             per_document[document.document_id] = {
-                "agreement": result.agreement.to_json(),
+                "agreement": result.agreement.to_json() if paired else None,
                 "replies": {
                     name: {
                         "tag_count": len(reply.tags),
+                        "succeeded": reply.succeeded,
                         "error": reply.error,
                         "unknown_concepts": reply.unknown_concepts,
                     }
@@ -100,19 +105,21 @@ def run_panel(
                 },
                 "job_id": job_id,
             }
+        scored_gold = {key: passage_gold[key] for key in passage_gold.keys() & complete}
         report = {
             "ontology_sha256": digest,
             "models": model_identities,
             "agreement": Counts(tp, fp, fn).to_json(),
+            "coverage": {"complete": len(complete), "total": len(documents)},
             "documents": per_document,
             "passage_strict": {
                 "models": {
-                    name: score_passage_report(tags, passage_gold, partial(has_definition, graph))
+                    name: score_passage_report(tags, scored_gold, partial(has_definition, graph))
                     for name, tags in predictions.items()
                 },
                 "merged": score_passage_report(
                     merged_tags,
-                    passage_gold,
+                    scored_gold,
                     partial(has_definition, graph),
                 ),
             },

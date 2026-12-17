@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import logging
@@ -26,7 +27,7 @@ from .span_schema import (
     SpanDocument,
     SpanRecord,
 )
-from .synthetic_checkpoint import _atomic_create
+from .synthetic_checkpoint import _atomic_write
 from .verifier_collect import Runner, RunnerReply
 
 LOGGER = logging.getLogger(__name__)
@@ -58,6 +59,10 @@ class PanelReply(SpanRecord):
     tags: tuple[SpanAnnotation, ...] = ()
     unknown_concepts: int = 0
     error: str | None = None
+
+    @property
+    def succeeded(self) -> bool:
+        return self.error is None
 
 
 class PanelDocument(SpanRecord):
@@ -120,7 +125,7 @@ def _read_checkpoint(
     if (
         checkpoint.fingerprint != fingerprint
         or checkpoint.document_id != document_id
-        or checkpoint.replies.keys() != runners.keys()
+        or checkpoint.replies.keys() - runners.keys()
     ):
         raise ValueError(f"checkpoint input changed for {document_id}")
     return checkpoint
@@ -159,34 +164,47 @@ def collect_panel(
         file_key = hashlib.sha256(document.document_id.encode()).hexdigest()
         path = checkpoint_dir / f"{file_key}.json"
 
-        if path.exists():
-            yield _read_checkpoint(path, fingerprint, document.document_id, runners)
-            continue
-        replies = {}
-        for source, run in sorted(runners.items()):
-            result = parse_panel_reply(run(prompt, cwd), document, source, concept_exists)
-            if result.error:
-                LOGGER.warning(
-                    "panel reply rejected for %s (%s): %s",
-                    document.document_id,
-                    source,
-                    result.error,
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        # Serialize updates to a document so concurrent resumes cannot overwrite
+        # a successful reply with an earlier read of the partial checkpoint.
+        with path.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            replies = (
+                _read_checkpoint(path, fingerprint, document.document_id, runners).replies
+                if path.exists()
+                else {}
+            )
+            for source, run in sorted(runners.items()):
+                previous = replies.get(source)
+                if previous is not None and previous.succeeded:
+                    continue
+                try:
+                    reply = run(prompt, cwd)
+                except (ValueError, subprocess.SubprocessError, FileNotFoundError):
+                    result = PanelReply(error="runner_failed")
+                else:
+                    result = parse_panel_reply(reply, document, source, concept_exists)
+                if result.error:
+                    LOGGER.warning(
+                        "panel reply rejected for %s (%s): %s",
+                        document.document_id,
+                        source,
+                        result.error,
+                    )
+                if result.unknown_concepts:
+                    LOGGER.warning(
+                        "unknown concepts for %s (%s): %d",
+                        document.document_id,
+                        source,
+                        result.unknown_concepts,
+                    )
+                replies[source] = result
+                row = PanelDocument(
+                    fingerprint=fingerprint, document_id=document.document_id, replies=replies
                 )
-            if result.unknown_concepts:
-                LOGGER.warning(
-                    "unknown concepts for %s (%s): %d",
-                    document.document_id,
-                    source,
-                    result.unknown_concepts,
-                )
-            replies[source] = result
-        row = PanelDocument(
+                _atomic_write(path, row.model_dump(mode="json"))
+        yield PanelDocument(
             fingerprint=fingerprint, document_id=document.document_id, replies=replies
-        )
-        yield (
-            row
-            if _atomic_create(path, row.model_dump(mode="json"))
-            else _read_checkpoint(path, fingerprint, document.document_id, runners)
         )
 
 

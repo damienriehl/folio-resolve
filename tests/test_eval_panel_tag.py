@@ -210,3 +210,61 @@ def test_fake_panel_end_to_end_writes_jobs_and_definition_split(ontology_file, t
     assert report["agreement"]["tp"] == 3
     assert report["passage_strict"]["merged"]["overall"]["fn"] == 1
     assert report["passage_strict"]["merged"]["by_definition"]["no_definition"]["fn"] == 1
+
+
+def test_failed_quote_retries_only_failed_source_and_excludes_incomplete_pair(
+    ontology_file, tmp_path
+):
+    from run_panel_tag import run_panel
+
+    claim = "https://folio.openlegalstandard.org/Rclaim"
+    voted = {**TAG, "concept": claim}
+    output = tmp_path / "out"
+    documents = [document(text="Claim"), document(1, "Claim")]
+    good = FakeRunner(voted)
+
+    def run(peer):
+        run_panel(
+            documents,
+            {"a": good, "b": peer},
+            ontology=ontology_file,
+            template=TEMPLATE,
+            output=output,
+            model_identities={"a": "fake", "b": "fake"},
+            passage_gold={"doc-0": {claim}, "doc-1": {claim}},
+        )
+        return json.loads((output / "panel-report.json").read_text())
+
+    def failed_first(prompt, cwd):
+        return FakeRunner({**voted, "text": "Other"} if "doc-0" in prompt else voted)(prompt, cwd)
+
+    report = run(failed_first)
+    assert report["agreement"]["tp"] == 1
+    assert report["agreement"]["fp"] == report["agreement"]["fn"] == 0
+    assert report["documents"]["doc-0"]["agreement"] is None
+    assert report["documents"]["doc-0"]["replies"]["b"]["error"] == "span_text_mismatch"
+    assert report["coverage"] == {"complete": 1, "total": 2}
+    for metrics in [
+        *report["passage_strict"]["models"].values(),
+        report["passage_strict"]["merged"],
+    ]:
+        assert (metrics["overall"]["tp"], metrics["overall"]["fn"]) == (1, 0)
+
+    corrected = FakeRunner(voted)
+    resumed = run(corrected)
+    assert len(good.prompts) == 2
+    assert len(corrected.prompts) == 1 and "doc-0" in corrected.prompts[0]
+    assert resumed["coverage"] == {"complete": 2, "total": 2}
+    assert resumed["agreement"]["tp"] == 2
+
+
+def test_success_is_checkpointed_before_the_other_runner_is_interrupted(tmp_path):
+    first = FakeRunner()
+    docs = [document()]
+    output = tmp_path / "out"
+    with pytest.raises(InterruptedError):
+        collect(docs, first, FakeRunner(stop_after=0), output)
+    replacement = FakeRunner()
+    (resumed,) = collect(docs, first, replacement, output)
+    assert len(first.prompts) == len(replacement.prompts) == 1
+    assert all(reply.error is None for reply in resumed.replies.values())
